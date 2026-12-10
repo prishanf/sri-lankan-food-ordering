@@ -16,6 +16,12 @@ if os.path.exists(os.path.join(HERE, "flyer.jpg")):
     b64 = base64.b64encode(open(os.path.join(HERE, "flyer.jpg"), "rb").read()).decode()
 else:  # repo checkout: the flyer ships as base64 text (push_files rejects binaries)
     b64 = open(os.path.join(HERE, "flyer.jpg.b64")).read().strip()
-out = src.replace("__FLYER_B64__", b64)
+# Replace ONLY the assignment: a blind replace of every "__FLYER_B64__"
+# would also rewrite the guard check (FLYER_B64 === "__FLYER_B64__")
+# and the header comment, making the guard compare FLYER_B64 to itself
+# and serve 404 for the flyer forever.
+marker = 'const FLYER_B64 = "__FLYER_B64__";'
+assert marker in src, "FLYER_B64 assignment missing from worker.src.js"
+out = src.replace(marker, 'const FLYER_B64 = "' + b64 + '";', 1)
 open(os.path.join(HERE, "worker.js"), "w").write(out)
 print(f"worker.js bytes: {len(out.encode())}  flyer b64 chars: {len(b64)}")

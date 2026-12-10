@@ -30,6 +30,11 @@ stmts = []
 for path in FILES:
     sql = open(path).read()
     sql = sql.replace("--> statement-breakpoint", ";")
+    # Strip full-line -- comments first: a semicolon inside a comment
+    # (schema.sql header has one) would otherwise split the SQL
+    # mid-comment and break the batch with a syntax error.
+    lines = [ln for ln in sql.splitlines() if not ln.strip().startswith("--")]
+    sql = "\n".join(lines)
     for part in sql.split(";"):
         s = part.strip()
         if s:

@@ -468,6 +468,16 @@ async function deleteMenu(db, args) {
   return { deleted: menuId };
 }
 
+async function activateMenu(db, args) {
+  const menuId = reqInt(args.menu_id, "menu_id");
+  const menu = await qFirst(db, "SELECT * FROM menus WHERE id = ?", [menuId]);
+  if (!menu) throw new Error(`Unknown menu: ${menuId}`);
+  // The activated menu becomes the current one; other active menus are archived.
+  await qRun(db, "UPDATE menus SET status = 'archived' WHERE vendor_id = ? AND status = 'active'", [menu.vendor_id]);
+  await qRun(db, "UPDATE menus SET status = 'active' WHERE id = ?", [menuId]);
+  return { menu_id: menuId, label: menu.label, menu_date: menu.menu_date, status: "active" };
+}
+
 async function publishMenu(db, args) {
   const slug = reqStr(args.slug, "slug", 100);
   const vendor = await getVendorBySlug(db, slug);
@@ -547,6 +557,7 @@ const ACTIONS = {
   updateOrderStatus,
   deleteOrder,
   deleteMenu,
+  activateMenu,
   publishMenu,
   setOrderingPaused,
   getGuide: async () => ({ guide: GUIDE }),
@@ -1306,7 +1317,7 @@ export default {
     }
 
     if (request.method === "GET" && url.pathname === "/flyer.jpg") {
-      if (!FLYER_B64 || FLYER_B64 === "__FLYER_B64__") {
+      if (!FLYER_B64 || FLYER_B64.length < 100) {
         return new Response("Flyer not embedded", { status: 404 });
       }
       const bytes = Uint8Array.from(atob(FLYER_B64), (c) => c.charCodeAt(0));

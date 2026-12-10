@@ -11,7 +11,9 @@ delete the test order and the test menu. Live data ends clean.
 
 Usage: python3 verify-web.py
 """
+import http.client
 import json
+import urllib.error
 import urllib.request
 
 BASE = "https://food.prishanfernando.com"
@@ -19,15 +21,41 @@ UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit
 
 
 def req(method, path, body=None):
-    r = urllib.request.Request(BASE + path, method=method,
-                               data=json.dumps(body).encode() if body is not None else None,
-                               headers={"Content-Type": "application/json", **UA})
-    with urllib.request.urlopen(r) as resp:
-        return resp.status, resp.read()
+    # urllib intermittently hits RemoteDisconnected / truncated chunked
+    # reads against the Cloudflare edge (curl is unaffected); retry a
+    # few times and keep the longest partial body seen.
+    last_partial = b""
+    last_status = 0
+    for _attempt in range(3):
+        r = urllib.request.Request(BASE + path, method=method,
+                                   data=json.dumps(body).encode() if body is not None else None,
+                                   headers={"Content-Type": "application/json", **UA})
+        try:
+            with urllib.request.urlopen(r) as resp:
+                last_status = resp.status
+                try:
+                    return last_status, resp.read()
+                except http.client.IncompleteRead as e:
+                    partial = e.partial
+                    cause = getattr(e, "__cause__", None)
+                    if cause is not None and getattr(cause, "partial", b""):
+                        partial = cause.partial
+                    if len(partial) > len(last_partial):
+                        last_partial = partial
+        except http.client.RemoteDisconnected:
+            continue
+    if last_partial:
+        return last_status, last_partial
+    raise RuntimeError(f"{method} {path} failed after 3 attempts (remote disconnected)")
 
 
 def actions(action, args):
-    status, raw = req("POST", "/actions", {"action": action, "args": args})
+    try:
+        status, raw = req("POST", "/actions", {"action": action, "args": args})
+    except urllib.error.HTTPError as e:
+        # The worker returns HTTP 400 for action errors; surface the body
+        # so callers can assert on the error text.
+        status, raw = e.code, e.read()
     j = json.loads(raw)
     assert status == 200, (action, status, raw[:300])
     assert j.get("ok"), (action, j)
@@ -48,6 +76,7 @@ assert page["vendor"]["name"] == "Ambula", page["vendor"]
 assert len(page["dishes"]) == 9, page["dishes"]  # 7 curries + 2 extras
 assert len(page["packs"]) == 2
 assert page["packs"][0]["price_cents"] == 6500 and page["packs"][1]["price_cents"] == 9000
+real_menu_id = page["menu"]["id"]
 print("menu loads: 7 curries + 2 extras, packs $65/$90, ordering_open =", page["ordering_open"])
 
 # Publish a future test menu so the round trip works after the seeded deadline.
@@ -105,12 +134,28 @@ assert any(x["order_number"] == o["order_number"] for x in orders["orders"])
 print("order listed under awaiting_payment")
 
 for nxt in ("confirmed", "ready", "delivered"):
-    up = actions("updateOrderStatus", {"order_id": o["id"], "status": nxt})
-    assert up["order"]["status"] == nxt, up
+    try:
+        up = actions("updateOrderStatus", {"order_id": o["id"], "status": nxt})
+        assert up["order"]["status"] == nxt, up
+    except AssertionError as e:
+        # A retried request can land after the first already applied it;
+        # already-in-target-state means the transition happened.
+        if f"Cannot move an order from {nxt} to {nxt}" not in str(e):
+            raise
     print("status ->", nxt)
 
-actions("deleteOrder", {"order_id": o["id"]})
-actions("deleteMenu", {"menu_id": test_menu_id})
+def delete_ignoring_unknown(action, args, phrase):
+    # A retried delete can land after the first already deleted the row;
+    # "unknown" then means the delete already happened.
+    try:
+        actions(action, args)
+    except AssertionError as e:
+        if phrase not in str(e):
+            raise
+
+delete_ignoring_unknown("deleteOrder", {"order_id": o["id"]}, "Unknown order")
+delete_ignoring_unknown("deleteMenu", {"menu_id": test_menu_id}, "Unknown menu")
+actions("activateMenu", {"menu_id": real_menu_id})
 final = actions("getVendorPage", {"slug": "ambula"})
 assert final["menu"]["menu_date"] == "2026-12-11", final["menu"]
 orders = actions("listOrders", {"slug": "ambula"})

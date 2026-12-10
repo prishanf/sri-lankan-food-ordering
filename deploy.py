@@ -52,6 +52,17 @@ def cf_req(code):
     return "async () => { " + code + " }"
 
 
+def parse_execute_output(out):
+    # The `execute` CLI wraps the Cloudflare envelope as
+    # {"content": [{"text": "<envelope JSON>"}]}; unwrap it before
+    # reading ["result"]. (The bare json.loads(out)["result"] form
+    # crashes with KeyError — the envelope is nested one level deeper.)
+    data = json.loads(out)
+    if isinstance(data, dict) and "content" in data:
+        return json.loads(data["content"][0]["text"])
+    return data
+
+
 def stage_build():
     r = subprocess.run([sys.executable, os.path.join(HERE, "build.py")],
                        capture_output=True, text=True)
@@ -71,7 +82,7 @@ def stage_d1(db_id):
             ),
             "d1-create",
         )
-        data = json.loads(out)
+        data = parse_execute_output(out)
         db_id = data["result"]["uuid"]
         print("created D1:", db_id)
     else:
@@ -164,7 +175,7 @@ def stage_dns():
         "return r.result; }"
     )
     out = run_code(check_dns, "dns-check")
-    existing = json.loads(out)["result"]
+    existing = parse_execute_output(out)["result"]
     if not existing:
         create_dns = (
             "async () => { const r = await cloudflare.request({ method: \"POST\", "
@@ -182,7 +193,7 @@ def stage_dns():
         "return (r.result || []).filter((x) => x.pattern === \"" + SUBDOMAIN + ".prishanfernando.com/*\"); }"
     )
     out = run_code(check_route, "route-check")
-    routes = json.loads(out)["result"]
+    routes = parse_execute_output(out)["result"]
     if not routes:
         create_route = (
             "async () => { const r = await cloudflare.request({ method: \"POST\", "

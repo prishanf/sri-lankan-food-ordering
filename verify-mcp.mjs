@@ -61,6 +61,7 @@ console.log("resources/list + read guide ok (" + resRead.body.result.contents[0]
 
 const menu = toolText(await call("get_menu", { vendor_slug: "ambula" }));
 assert(menu.vendor.name === "Ambula" && menu.dishes.length === 9 && menu.packs.length === 2, "menu shape");
+const realMenuId = menu.menu.id;
 console.log("get_menu ok: 9 dishes, 2 packs");
 
 // Test menu with a future deadline (seeded menu's deadline may already be past).
@@ -113,6 +114,7 @@ const act = async (action, args) => {
 };
 await act("deleteOrder", { order_id: order.id });
 await act("deleteMenu", { menu_id: pub.menu_id });
+await act("activateMenu", { menu_id: realMenuId });
 const clean = toolText(await call("list_orders", { vendor_slug: "ambula" }));
 assert(clean.orders.length === 0, "orders not clean");
 console.log("test order + menu deleted; live data clean");
