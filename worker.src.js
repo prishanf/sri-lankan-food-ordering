@@ -1235,7 +1235,7 @@ function renderVendor() {
   ['all', 'awaiting_payment', 'confirmed', 'ready', 'delivered', 'cancelled'].forEach(function (f) {
     var label = f === 'all' ? 'All' : f.replace(/_/g, ' ');
     var n = f === 'all' ? state.orders.length : (counts[f] || 0);
-    h += '<span class="chip' + (state.filter === f ? ' sel' : '') + '" onclick="setFilter(\'' + f + '\')">' + label + ' (' + n + ')</span>';
+    h += '<span class="chip' + (state.filter === f ? ' sel' : '') + '" onclick="setFilter(\\'' + f + '\\')">' + label + ' (' + n + ')</span>';
   });
   var list = state.orders.filter(function (o) { return state.filter === 'all' || o.status === state.filter; });
   if (!list.length) h += '<p class="muted">No orders here yet.</p>';
@@ -1248,9 +1248,9 @@ function renderVendor() {
       + '<div class="muted">' + esc(o.address) + (o.postal_code ? ' · ' + esc(o.postal_code) : '') + '</div>'
       + (o.notes ? '<div class="muted">Note: ' + esc(o.notes) + '</div>' : '')
       + '<div class="muted">' + esc(o.created_at) + '</div>';
-    if (o.status === 'awaiting_payment') h += '<button class="btn small" onclick="setStatus(' + o.id + ', \'confirmed\')">Confirm payment</button><button class="btn small ghost" onclick="setStatus(' + o.id + ', \'cancelled\')">Cancel</button>';
-    if (o.status === 'confirmed') h += '<button class="btn small" onclick="setStatus(' + o.id + ', \'ready\')">Mark ready</button><button class="btn small ghost" onclick="setStatus(' + o.id + ', \'cancelled\')">Cancel</button>';
-    if (o.status === 'ready') h += '<button class="btn small" onclick="setStatus(' + o.id + ', \'delivered\')">Mark delivered</button>';
+    if (o.status === 'awaiting_payment') h += '<button class="btn small" onclick="setStatus(' + o.id + ', \\'confirmed\\')">Confirm payment</button><button class="btn small ghost" onclick="setStatus(' + o.id + ', \\'cancelled\\')">Cancel</button>';
+    if (o.status === 'confirmed') h += '<button class="btn small" onclick="setStatus(' + o.id + ', \\'ready\\')">Mark ready</button><button class="btn small ghost" onclick="setStatus(' + o.id + ', \\'cancelled\\')">Cancel</button>';
+    if (o.status === 'ready') h += '<button class="btn small" onclick="setStatus(' + o.id + ', \\'delivered\\')">Mark delivered</button>';
     h += '</div>';
   });
   h += '</div>';

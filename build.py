@@ -7,6 +7,9 @@ worker.src.js is the source of truth (also what goes in the repo).
 """
 import base64
 import os
+import subprocess
+import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -25,3 +28,47 @@ assert marker in src, "FLYER_B64 assignment missing from worker.src.js"
 out = src.replace(marker, 'const FLYER_B64 = "' + b64 + '";', 1)
 open(os.path.join(HERE, "worker.js"), "w").write(out)
 print(f"worker.js bytes: {len(out.encode())}  flyer b64 chars: {len(b64)}")
+
+# Guard against the Dec 10 blank-page bug: the page HTML/JS lives inside a
+# JS template literal in worker.src.js, so `node --check worker.js` does NOT
+# validate the inline <script> — a bare \' in the template is eaten by the
+# literal and terminates the served JS string, killing the whole script
+# (page renders header only, no error shown). Evaluate the template literal
+# exactly as the worker does at runtime, extract the SERVED inline script,
+# and syntax-check that; fail the build if broken.
+check_js = (
+    "import fs from 'node:fs';\n"
+    "const src = fs.readFileSync(process.argv[2], 'utf8');\n"
+    "const fn = src.indexOf('function pageHtml()');\n"
+    "if (fn < 0) { console.error('pageHtml not found'); process.exit(1); }\n"
+    "const start = src.indexOf('return `', fn);\n"
+    "if (start < 0) { console.error('page template not found'); process.exit(1); }\n"
+    "const end = src.indexOf('`', start + 8);\n"
+    "const tpl = src.slice(start + 8, end);\n"
+    "if (tpl.includes('${')) { console.error('template has ${} interpolation — guard cannot eval it safely'); process.exit(1); }\n"
+    "const served = eval('`' + tpl + '`');\n"
+    "const m = served.match(/<script>([\\s\\S]*?)<\\/script>/);\n"
+    "if (!m) { console.error('no <script> in served HTML'); process.exit(1); }\n"
+    "fs.writeFileSync(process.argv[3], m[1]);\n"
+    "console.log('served inline script bytes:', m[1].length);\n"
+)
+with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False) as cf:
+    cf.write(check_js)
+    check_file = cf.name
+with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as tf:
+    tmp = tf.name
+r = subprocess.run(["node", check_file, os.path.join(HERE, "worker.js"), tmp],
+                   capture_output=True, text=True)
+print(r.stdout, end="")
+if r.returncode != 0:
+    print(r.stderr, file=sys.stderr)
+    os.unlink(check_file)
+    os.unlink(tmp)
+    raise SystemExit("could not extract the served inline <script>")
+r = subprocess.run(["node", "--check", tmp], capture_output=True, text=True)
+os.unlink(check_file)
+os.unlink(tmp)
+if r.returncode != 0:
+    print(r.stderr, file=sys.stderr)
+    raise SystemExit("inline <script> in worker.js has a JS syntax error — fix worker.src.js")
+print("inline <script> syntax OK")

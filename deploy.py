@@ -175,7 +175,10 @@ def stage_dns():
         "return r.result; }"
     )
     out = run_code(check_dns, "dns-check")
-    existing = parse_execute_output(out)["result"]
+    res = parse_execute_output(out)
+    # dns-check returns r.result, a bare array — the unwrapped envelope IS
+    # the list, not {"result": [...]}. Handle both shapes.
+    existing = res["result"] if isinstance(res, dict) else res
     if not existing:
         create_dns = (
             "async () => { const r = await cloudflare.request({ method: \"POST\", "
@@ -193,7 +196,8 @@ def stage_dns():
         "return (r.result || []).filter((x) => x.pattern === \"" + SUBDOMAIN + ".prishanfernando.com/*\"); }"
     )
     out = run_code(check_route, "route-check")
-    routes = parse_execute_output(out)["result"]
+    res = parse_execute_output(out)
+    routes = res["result"] if isinstance(res, dict) else res
     if not routes:
         create_route = (
             "async () => { const r = await cloudflare.request({ method: \"POST\", "
