@@ -38,3 +38,26 @@ INSERT OR IGNORE INTO packs
 VALUES
   (1, 1, '5-Curries Pack', 5, 6500, 'Free Papadam & Moru Chilly'),
   (2, 1, 'All 7 Curries Pack', 7, 9000, 'Free 2-Egg Omelette, Papadam & Moru Chilly');
+
+-- Example order (is_example = 1): one realistic 5-Curries Pack order in
+-- awaiting_payment, so the vendor can see what an order looks like and try
+-- the status buttons. Idempotent: the fixed order_number makes the
+-- INSERT OR IGNORE a no-op on re-runs, and the order_dishes insert is
+-- guarded by NOT EXISTS. The vendor can delete it from the Vendor tab.
+-- It is a delivery order (it has an address). Test/verify scripts must
+-- ignore is_example orders when checking that live data is clean.
+INSERT OR IGNORE INTO orders
+  (order_number, vendor_id, menu_id, pack_id, customer_name, customer_phone,
+   address, postal_code, notes, delivery_in_zone, total_cents, status,
+   is_example, fulfilment, payment_method, whatsapp_status)
+VALUES
+  ('AMB-EX-1000', 1, 1, 1, 'Example Customer', '604-555-0100',
+   '1 Sample Street, Vancouver', 'V6B 1A1',
+   'Example order — shows how a real order looks. Delete it from the Vendor tab when you no longer need it.',
+   1, 6500, 'awaiting_payment', 1, 'delivery', 'etransfer', 'not_configured');
+
+INSERT INTO order_dishes (order_id, dish_id, dish_name, category)
+SELECT o.id, d.id, d.name, 'curry'
+FROM orders o JOIN dishes d ON d.menu_id = 1 AND d.category = 'curry' AND d.sort_order <= 5
+WHERE o.order_number = 'AMB-EX-1000'
+AND NOT EXISTS (SELECT 1 FROM order_dishes od WHERE od.order_id = o.id);

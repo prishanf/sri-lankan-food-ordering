@@ -83,6 +83,15 @@ HTTP support — put your token in the `Authorization` header):
 }
 ```
 
+## WhatsApp order notifications
+
+When an order is placed (web checkout or MCP `place_order`), the app
+sends the vendor a WhatsApp message with the order details, via the
+official WhatsApp Business Cloud API. It never fails the order — if
+WhatsApp isn't configured the order still succeeds and the Vendor tab
+shows "WhatsApp: not configured". Setup (Meta app, utility template,
+secrets) is documented in [DEPLOYMENT.md](DEPLOYMENT.md).
+
 ## Run it
 
 Single-file Cloudflare Worker, no dependencies, no build step beyond

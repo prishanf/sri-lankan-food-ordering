@@ -2,15 +2,21 @@
 // Node's fetch (undici) does not use proxy env vars, so no NO_PROXY issue.
 // Sends a browser User-Agent: the zone returns 1010 for bare-library UAs.
 //
-// Flow: initialize -> tools/list (8) -> resources/list + read guide ->
+// Flow: initialize -> tools/list (15) -> resources/list + read guide ->
 // get_menu -> place_order round trip on a future test menu -> list_orders
-// -> update_order_status through to delivered -> delete test order/menu
-// -> 401 with no token and with a wrong token. Live data ends clean.
+// -> update_order_status through to picked_up -> pickup + cash via MCP ->
+// admin tools: add_vendor, update_vendor, set_vendor_pin, list_all_orders,
+// deactivate_vendor, list_audit_log (audit entry, actor mcp, no secrets)
+// -> delete test orders via MCP delete_order -> delete test menu via the
+// vendor web actions (signed in with VENDOR_PIN) -> 401 with no token and
+// with a wrong token. Live data ends clean apart from the example order.
 //
-// Usage: MCP_TOKEN=<token> node verify-mcp.mjs
+// Usage: MCP_TOKEN=<token> VENDOR_PIN=<ambula pin> node verify-mcp.mjs
 const BASE = "https://food.prishanfernando.com/mcp";
 const TOKEN = process.env.MCP_TOKEN;
 if (!TOKEN) { console.error("MCP_TOKEN env var required"); process.exit(1); }
+const VENDOR_PIN = process.env.VENDOR_PIN;
+if (!VENDOR_PIN) { console.error("VENDOR_PIN env var required (Ambula's 6-digit PIN, for menu cleanup)"); process.exit(1); }
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36";
 
 let id = 0;
@@ -47,11 +53,11 @@ console.log("initialize ok, protocol 2025-03-26");
 
 const list = await rpc("tools/list", {}, TOKEN);
 const names = list.body.result.tools.map((t) => t.name);
-assert(names.length === 8, "expected 8 tools, got " + names.length);
-for (const n of ["list_vendors", "get_menu", "place_order", "list_orders", "update_order_status", "publish_menu", "pause_ordering", "get_guide"]) {
+assert(names.length === 15, "expected 15 tools, got " + names.length);
+for (const n of ["list_vendors", "get_menu", "place_order", "list_orders", "update_order_status", "delete_order", "publish_menu", "pause_ordering", "set_vendor_pin", "add_vendor", "update_vendor", "deactivate_vendor", "list_all_orders", "list_audit_log", "get_guide"]) {
   assert(names.includes(n), "missing tool " + n);
 }
-console.log("tools/list 8/8:", names.join(", "));
+console.log("tools/list 15/15:", names.join(", "));
 
 const resList = await rpc("resources/list", {}, TOKEN);
 assert(resList.body.result.resources.some((r) => r.uri === "food-ordering://guide"), "guide resource missing");
@@ -96,28 +102,85 @@ console.log("place_order ok:", order.order_number);
 
 const listed = toolText(await call("list_orders", { vendor_slug: "ambula", status: "awaiting_payment" }));
 assert(listed.orders.some((o) => o.order_number === order.order_number), "order not listed");
-for (const next of ["confirmed", "ready", "delivered"]) {
+for (const next of ["confirmed", "ready", "picked_up"]) {
   const up = toolText(await call("update_order_status", { order_id: order.id, status: next }));
   assert(up.order.status === next, "status " + next);
   console.log("status ->", next);
 }
 
-// Cleanup via the web actions (deleteOrder/deleteMenu are not MCP tools).
-const act = async (action, args) => {
+// Pickup + cash via MCP: no address needed, fields recorded on the order.
+const placed2 = toolText(await call("place_order", {
+  vendor_slug: "ambula", menu_id: pub.menu_id, pack_id: pack5.id, dish_ids: curryIds.slice(0, 5),
+  customer_name: "MCP Pickup", customer_phone: "604-555-0102",
+  fulfilment: "pickup", payment_method: "cash",
+}));
+const order2 = placed2.order;
+assert(order2.fulfilment === "pickup" && order2.payment_method === "cash", "pickup/cash fields");
+assert(order2.address === "", "pickup order should have no address");
+console.log("place_order pickup + cash ok:", order2.order_number);
+// Pickup ends straight from confirmed (no separate "ready" step needed).
+const up2a = toolText(await call("update_order_status", { order_id: order2.id, status: "confirmed" }));
+assert(up2a.order.status === "confirmed", "status confirmed");
+const up2 = toolText(await call("update_order_status", { order_id: order2.id, status: "picked_up" }));
+assert(up2.order.status === "picked_up", "status picked_up");
+console.log("pickup order status -> confirmed -> picked_up");
+
+// Admin tools via MCP: add a test vendor, set its PIN, edit it, check the
+// audit log (actor mcp, no secrets in details), list all orders, deactivate.
+const added = toolText(await call("add_vendor", {
+  name: "MCP Test Vendor", slug: "mcp-test-vendor", phone: "604-555-0198",
+  email: "mcp-test@example.com", delivery_area: "Test area", tagline: "MCP test only",
+}));
+assert(added.vendor.slug === "mcp-test-vendor" && added.vendor.active === true, "add_vendor shape");
+console.log("add_vendor ok: test vendor id", added.vendor.id);
+const pinSet = toolText(await call("set_vendor_pin", { vendor_slug: "mcp-test-vendor", pin: "123456" }));
+assert(pinSet.pin_set === true, "set_vendor_pin shape");
+const updated = toolText(await call("update_vendor", { vendor_slug: "mcp-test-vendor", phone: "604-555-0197" }));
+assert(updated.vendor.phone === "604-555-0197", "update_vendor shape");
+const allOrders = toolText(await call("list_all_orders", {}));
+assert(allOrders.orders.some((o) => o.order_number === "AMB-EX-1000" && o.vendor_name === "Ambula"), "list_all_orders should show the example order with vendor name");
+console.log("list_all_orders ok:", allOrders.orders.length, "orders across vendors");
+const audit = toolText(await call("list_audit_log", { limit: 10 }));
+const addedEntry = audit.entries.find((e) => e.action === "vendor_added" && e.details && e.details.slug === "mcp-test-vendor");
+assert(addedEntry && addedEntry.actor === "mcp", "audit entry for vendor_added (actor mcp) missing");
+assert(!JSON.stringify(audit.entries).includes("123456"), "audit log must never contain a PIN");
+const pinEntry = audit.entries.find((e) => e.action === "vendor_pin_set");
+assert(pinEntry && pinEntry.actor === "mcp", "audit entry for vendor_pin_set missing");
+console.log("list_audit_log ok: vendor_added + vendor_pin_set recorded as mcp, no secrets in details");
+const deact = toolText(await call("deactivate_vendor", { vendor_slug: "mcp-test-vendor" }));
+assert(deact.vendor.active === false, "deactivate_vendor shape");
+const vendors = toolText(await call("list_vendors", {}));
+assert(!vendors.vendors.some((v) => v.slug === "mcp-test-vendor"), "deactivated vendor must not be listed");
+console.log("deactivate_vendor ok: test vendor deactivated and hidden from the public list");
+
+// Cleanup: delete test orders via the MCP delete_order tool; delete the
+// test menu via the vendor web actions (signed in with VENDOR_PIN).
+const act = async (action, args, cookie) => {
   const r = await fetch("https://food.prishanfernando.com/actions", {
-    method: "POST", headers: { "content-type": "application/json", "user-agent": UA },
+    method: "POST", headers: { "content-type": "application/json", "user-agent": UA, ...(cookie ? { cookie } : {}) },
     body: JSON.stringify({ action, args }),
   });
   const j = await r.json();
   if (!j.ok) throw new Error(action + " failed: " + j.error);
   return j;
 };
-await act("deleteOrder", { order_id: order.id });
-await act("deleteMenu", { menu_id: pub.menu_id });
-await act("activateMenu", { menu_id: realMenuId });
+const loginRes = await fetch("https://food.prishanfernando.com/actions", {
+  method: "POST", headers: { "content-type": "application/json", "user-agent": UA },
+  body: JSON.stringify({ action: "loginWithPin", args: { slug: "ambula", pin: VENDOR_PIN } }),
+});
+const loginJson = await loginRes.json();
+if (!loginJson.ok) throw new Error("vendor login failed: " + loginJson.error);
+const cookie = loginRes.headers.get("set-cookie").split(";")[0];
+console.log("vendor signed in for menu cleanup");
+toolText(await call("delete_order", { order_id: order.id }));
+toolText(await call("delete_order", { order_id: order2.id }));
+await act("deleteMenu", { menu_id: pub.menu_id }, cookie);
+await act("activateMenu", { menu_id: realMenuId }, cookie);
 const clean = toolText(await call("list_orders", { vendor_slug: "ambula" }));
-assert(clean.orders.length === 0, "orders not clean");
-console.log("test order + menu deleted; live data clean");
+const realOrders = clean.orders.filter((o) => !o.is_example);
+assert(realOrders.length === 0, "orders not clean: " + JSON.stringify(realOrders));
+assert(clean.orders.some((o) => o.order_number === "AMB-EX-1000" && o.is_example), "example order missing");
+console.log("test orders + menu deleted; live data clean apart from the example order AMB-EX-1000");
 
 // Auth failures.
 const noToken = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-mcp", version: "1.0.0" } }, null);

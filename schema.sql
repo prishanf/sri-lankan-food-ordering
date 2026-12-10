@@ -14,8 +14,57 @@ CREATE TABLE IF NOT EXISTS vendors (
   delivery_radius_km INTEGER,
   delivery_center TEXT,
   ordering_paused INTEGER NOT NULL DEFAULT 0,
+  pin_hash TEXT,
+  email TEXT,
+  active INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Vendor sign-in sessions: the session token itself is never stored —
+-- only its SHA-256 hash. The token lives in an HttpOnly Secure cookie
+-- (30 days) set on PIN or magic-link sign-in.
+CREATE TABLE IF NOT EXISTS vendor_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash TEXT NOT NULL UNIQUE,
+  vendor_id INTEGER NOT NULL REFERENCES vendors(id),
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Magic-link tokens: random, single-use, 15-minute expiry. Only the
+-- SHA-256 hash is stored; the token itself is emailed to the vendor.
+CREATE TABLE IF NOT EXISTS vendor_magic_links (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash TEXT NOT NULL UNIQUE,
+  vendor_id INTEGER NOT NULL REFERENCES vendors(id),
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Admin sessions: SHA-256 hashes of admin session tokens (30-day
+-- HttpOnly Secure cookies). The admin PIN itself is a Worker secret
+-- (ADMIN_PIN) — never stored in the database or the code.
+CREATE TABLE IF NOT EXISTS admin_sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token_hash TEXT NOT NULL UNIQUE,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Audit log: every admin action, whether via MCP or the web admin page.
+-- actor is "mcp" or "admin-web". details is JSON — never put secrets
+-- (PINs, tokens, magic-link tokens) in it.
+CREATE TABLE IF NOT EXISTS audit_logs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor TEXT NOT NULL,
+  action TEXT NOT NULL,
+  target_type TEXT,
+  target_id INTEGER,
+  details TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(id DESC);
 
 CREATE TABLE IF NOT EXISTS menus (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -24,6 +73,7 @@ CREATE TABLE IF NOT EXISTS menus (
   menu_date TEXT NOT NULL,
   deadline_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'active',
+  image_b64 TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -61,6 +111,11 @@ CREATE TABLE IF NOT EXISTS orders (
   delivery_in_zone INTEGER NOT NULL DEFAULT 1,
   total_cents INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'awaiting_payment',
+  is_example INTEGER NOT NULL DEFAULT 0,
+  fulfilment TEXT NOT NULL DEFAULT 'delivery',
+  payment_method TEXT NOT NULL DEFAULT 'etransfer',
+  whatsapp_status TEXT NOT NULL DEFAULT 'not_configured',
+  whatsapp_message_id TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 

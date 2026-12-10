@@ -4,13 +4,16 @@
 Stages (run in order; --only <stage> runs one):
   build   - build worker.js from worker.src.js (embeds the flyer)
   d1      - create the D1 database (or reuse --db-id) and apply schema+seed
-  secret  - set the MCP_TOKEN Worker secret (read from env MCP_TOKEN)
+  secret  - set Worker secrets from env vars: MCP_TOKEN and any of
+            WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_TEMPLATE,
+            WHATSAPP_TEST_RECIPIENT that are set (at least one required)
   upload  - gzip+base64 the worker, stage it in D1 chunks, assemble+upload
   dns     - ensure DNS A record + Workers route for food.prishanfernando.com
 
 Usage:
   python3 deploy.py --db-id <uuid> [--only build|d1|secret|upload|dns]
   MCP_TOKEN=<token> python3 deploy.py --db-id <uuid> --only secret
+  WHATSAPP_TOKEN=<token> WHATSAPP_PHONE_NUMBER_ID=<id> python3 deploy.py --db-id <uuid> --only secret
 
 The Cloudflare `execute` CLI takes its code as one argv string (128 KiB
 limit), so the worker is staged in D1 in ~30 KiB chunks first (same pattern
@@ -101,17 +104,49 @@ def stage_d1(db_id):
     return db_id
 
 
-def stage_secret(token):
-    if not token:
-        raise SystemExit("MCP_TOKEN env var is empty — generate one (openssl rand -hex 32) and retry")
+SECRET_NAMES = [
+    "MCP_TOKEN",
+    "WHATSAPP_TOKEN",
+    "WHATSAPP_PHONE_NUMBER_ID",
+    "WHATSAPP_TEMPLATE",
+    "WHATSAPP_TEST_RECIPIENT",
+    "RESEND_API_KEY",
+    "ADMIN_PIN",
+]
+
+
+def set_secret(name, value):
     code = (
         "async () => { const r = await cloudflare.request({ method: \"PUT\", "
         "path: `/accounts/${accountId}/workers/scripts/" + WORKER_NAME + "/secrets`, "
-        "body: { name: \"MCP_TOKEN\", text: " + json.dumps(token) + ", type: \"secret_text\" } }); "
+        "body: { name: \"" + name + "\", text: " + json.dumps(value) + ", type: \"secret_text\" } }); "
         "return r; }"
     )
-    run_code(code, "secret")
-    print("MCP_TOKEN secret set (no redeploy needed for rotation)")
+    run_code(code, f"secret-{name}")
+    print(f"{name} secret set (no redeploy needed for rotation)")
+
+
+def delete_secret(name):
+    code = (
+        "async () => { const r = await cloudflare.request({ method: \"DELETE\", "
+        "path: `/accounts/${accountId}/workers/scripts/" + WORKER_NAME + "/secrets/" + name + "` }); "
+        "return r; }"
+    )
+    run_code(code, f"secret-delete-{name}")
+    print(f"{name} secret deleted")
+
+
+def stage_secret():
+    # Set every known secret that is present in env; require at least one.
+    # (The old behaviour — MCP_TOKEN only, failing when empty — is the
+    # special case of this: MCP_TOKEN=<token> ... --only secret.)
+    present = [n for n in SECRET_NAMES if os.environ.get(n)]
+    if not present:
+        raise SystemExit(
+            "No secrets provided — set at least one of: " + ", ".join(SECRET_NAMES)
+        )
+    for name in present:
+        set_secret(name, os.environ[name])
 
 
 def stage_upload(db_id):
@@ -215,7 +250,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--db-id", default="")
     ap.add_argument("--only", choices=["build", "d1", "secret", "upload", "dns"], default="")
+    ap.add_argument("--delete-secret", default="", metavar="NAME",
+                    help="Delete one Worker secret (e.g. a temporary ADMIN_PIN) and exit")
     args = ap.parse_args()
+    if args.delete_secret:
+        delete_secret(args.delete_secret)
+        print("done.")
+        return
     stages = [args.only] if args.only else ["build", "d1", "secret", "upload", "dns"]
     db_id = args.db_id
     for st in stages:
@@ -225,7 +266,7 @@ def main():
         elif st == "d1":
             db_id = stage_d1(db_id)
         elif st == "secret":
-            stage_secret(os.environ.get("MCP_TOKEN", ""))
+            stage_secret()
         elif st == "upload":
             if not db_id:
                 raise SystemExit("--db-id is required for upload")
