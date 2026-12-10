@@ -1,0 +1,5 @@
+worker.js
+worker.js.gz
+worker.js.gz.b64
+__pycache__/
+*.pyc

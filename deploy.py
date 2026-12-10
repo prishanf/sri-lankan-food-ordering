@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Deploy the Sri Lankan Food Ordering Worker to Cloudflare.
+
+Stages (run in order; --only <stage> runs one):
+  build   - build worker.js from worker.src.js (embeds the flyer)
+  d1      - create the D1 database (or reuse --db-id) and apply schema+seed
+  secret  - set the MCP_TOKEN Worker secret (read from env MCP_TOKEN)
+  upload  - gzip+base64 the worker, stage it in D1 chunks, assemble+upload
+  dns     - ensure DNS A record + Workers route for food.prishanfernando.com
+
+Usage:
+  python3 deploy.py --db-id <uuid> [--only build|d1|secret|upload|dns]
+  MCP_TOKEN=<token> python3 deploy.py --db-id <uuid> --only secret
+
+The Cloudflare `execute` CLI takes its code as one argv string (128 KiB
+limit), so the worker is staged in D1 in ~30 KiB chunks first (same pattern
+as the goal-setting-system deploy), then assembled and uploaded by one
+execute call that reads the chunks back. The base64 never passes through
+the agent's context: this script reads the local file and embeds it.
+"""
+import argparse
+import gzip
+import json
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ZONE_ID = "827822c966d958e1aa7247a408795e17"
+WORKER_NAME = "sri-lankan-food-ordering"
+DB_NAME = "sri-lankan-food-ordering-db"
+SUBDOMAIN = "food"
+CHUNK_SIZE = 30000
+
+
+def run_code(code, label=""):
+    args = json.dumps({"code": code})
+    r = subprocess.run(
+        ["/opt/hatch/bin/cloudflare", "execute", "--arguments-json", args],
+        capture_output=True, text=True,
+    )
+    print(f"[{label}] rc={r.returncode}")
+    print("  out tail:", r.stdout[-1000:])
+    if r.stderr:
+        print("  err tail:", r.stderr[-400:])
+    if r.returncode != 0:
+        raise SystemExit(f"execute failed at stage {label}")
+    return r.stdout
+
+
+def cf_req(code):
+    return "async () => { " + code + " }"
+
+
+def stage_build():
+    r = subprocess.run([sys.executable, os.path.join(HERE, "build.py")],
+                       capture_output=True, text=True)
+    print(r.stdout)
+    if r.returncode != 0:
+        print(r.stderr)
+        raise SystemExit("build.py failed")
+
+
+def stage_d1(db_id):
+    if not db_id:
+        out = run_code(
+            cf_req(
+                "const r = await cloudflare.request({ method: \"POST\", "
+                "path: `/accounts/${accountId}/d1/database`, "
+                f"body: {{ name: \"{DB_NAME}\" }} }}); return r;"
+            ),
+            "d1-create",
+        )
+        data = json.loads(out)
+        db_id = data["result"]["uuid"]
+        print("created D1:", db_id)
+    else:
+        print("using D1:", db_id)
+    for sql_file in ("schema.sql", "seed.sql"):
+        r = subprocess.run(
+            [sys.executable, os.path.join(HERE, "d1-apply.py"), db_id,
+             os.path.join(HERE, sql_file)],
+            capture_output=True, text=True,
+        )
+        print(f"[{sql_file}] rc={r.returncode}")
+        print(r.stdout[-1500:])
+        if r.returncode != 0:
+            raise SystemExit(f"d1-apply failed for {sql_file}")
+    print("DB_ID=" + db_id)
+    return db_id
+
+
+def stage_secret(token):
+    if not token:
+        raise SystemExit("MCP_TOKEN env var is empty — generate one (openssl rand -hex 32) and retry")
+    code = (
+        "async () => { const r = await cloudflare.request({ method: \"PUT\", "
+        "path: `/accounts/${accountId}/workers/scripts/" + WORKER_NAME + "/secrets`, "
+        "body: { name: \"MCP_TOKEN\", text: " + json.dumps(token) + ", type: \"secret_text\" } }); "
+        "return r; }"
+    )
+    run_code(code, "secret")
+    print("MCP_TOKEN secret set (no redeploy needed for rotation)")
+
+
+def stage_upload(db_id):
+    raw = open(os.path.join(HERE, "worker.js"), "rb").read()
+    b64 = __import__("base64").b64encode(gzip.compress(raw, compresslevel=9)).decode()
+    chunks = [b64[i:i + CHUNK_SIZE] for i in range(0, len(b64), CHUNK_SIZE)]
+    print(f"worker gzip+b64: {len(b64)} chars in {len(chunks)} chunks")
+    create = (
+        "async () => { const q = async (sql, params) => cloudflare.request({ method: \"POST\", "
+        "path: `/accounts/${accountId}/d1/database/" + db_id + "/query`, "
+        "body: { sql, params: params || [] } }); "
+        "await q(\"DROP TABLE IF EXISTS deploy_chunks\"); "
+        "const c = await q(\"CREATE TABLE deploy_chunks (id INTEGER PRIMARY KEY, chunk TEXT NOT NULL)\"); "
+        "return { created: c.success }; }"
+    )
+    run_code(create, "staging-table")
+    for i, ch in enumerate(chunks):
+        code = (
+            "async () => { const CHUNK = \"" + ch + "\"; "
+            "const r = await cloudflare.request({ method: \"POST\", "
+            "path: `/accounts/${accountId}/d1/database/" + db_id + "/query`, "
+            "body: { sql: \"INSERT INTO deploy_chunks (id, chunk) VALUES (?, ?)\", "
+            "params: [" + str(i) + ", CHUNK] } }); "
+            "return { ok: r.success, id: " + str(i) + ", len: CHUNK.length }; }"
+        )
+        run_code(code, f"chunk-{i}")
+    verify = (
+        "async () => { const r = await cloudflare.request({ method: \"POST\", "
+        "path: `/accounts/${accountId}/d1/database/" + db_id + "/query`, "
+        "body: { sql: \"SELECT COUNT(*) AS n, SUM(LENGTH(chunk)) AS total FROM deploy_chunks\", params: [] } }); "
+        "return r.result[0].results[0]; }"
+    )
+    run_code(verify, "verify-chunks")
+    assemble = (
+        "async () => { const dbId = \"" + db_id + "\"; "
+        "const q = async (sql, params) => cloudflare.request({ method: \"POST\", "
+        "path: `/accounts/${accountId}/d1/database/${dbId}/query`, "
+        "body: { sql, params: params || [] } }); "
+        "const rows = await q(\"SELECT chunk FROM deploy_chunks ORDER BY id\"); "
+        "const b64 = rows.result[0].results.map((r) => r.chunk).join(\"\"); "
+        "const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)); "
+        "const code = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream(\"gzip\"))).text(); "
+        "const metadata = { main_module: \"worker.js\", compatibility_date: \"2025-03-01\", "
+        "bindings: [{ type: \"d1\", name: \"DB\", database_id: dbId }] }; "
+        "const form = new FormData(); "
+        "form.append(\"metadata\", new Blob([JSON.stringify(metadata)], { type: \"application/json\" })); "
+        "form.append(\"worker.js\", new Blob([code], { type: \"application/javascript+module\" }), \"worker.js\"); "
+        "const put = await cloudflare.request({ method: \"PUT\", "
+        "path: \"/accounts/\" + accountId + \"/workers/scripts/" + WORKER_NAME + "\", body: form }); "
+        "return { b64len: b64.length, bytes: code.length, put }; }"
+    )
+    run_code(assemble, "upload-worker")
+    print("worker uploaded:", WORKER_NAME)
+
+
+def stage_dns():
+    # DNS A record (proxied) for food.prishanfernando.com, if missing.
+    check_dns = (
+        "async () => { const r = await cloudflare.request({ method: \"GET\", "
+        "path: `/zones/" + ZONE_ID + "/dns_records?name=" + SUBDOMAIN + ".prishanfernando.com&type=A` }); "
+        "return r.result; }"
+    )
+    out = run_code(check_dns, "dns-check")
+    existing = json.loads(out)["result"]
+    if not existing:
+        create_dns = (
+            "async () => { const r = await cloudflare.request({ method: \"POST\", "
+            "path: `/zones/" + ZONE_ID + "/dns_records`, "
+            "body: { type: \"A\", name: \"" + SUBDOMAIN + "\", content: \"192.0.2.1\", proxied: true, ttl: 1 } }); "
+            "return r; }"
+        )
+        run_code(create_dns, "dns-create")
+    else:
+        print("DNS record already exists:", existing[0]["id"])
+    # Workers route, if missing.
+    check_route = (
+        "async () => { const r = await cloudflare.request({ method: \"GET\", "
+        "path: `/zones/" + ZONE_ID + "/workers/routes` }); "
+        "return (r.result || []).filter((x) => x.pattern === \"" + SUBDOMAIN + ".prishanfernando.com/*\"); }"
+    )
+    out = run_code(check_route, "route-check")
+    routes = json.loads(out)["result"]
+    if not routes:
+        create_route = (
+            "async () => { const r = await cloudflare.request({ method: \"POST\", "
+            "path: `/zones/" + ZONE_ID + "/workers/routes`, "
+            "body: { pattern: \"" + SUBDOMAIN + ".prishanfernando.com/*\", script: \"" + WORKER_NAME + "\" } }); "
+            "return r; }"
+        )
+        run_code(create_route, "route-create")
+    else:
+        print("Workers route already exists:", routes[0]["id"])
+    print("live at: https://" + SUBDOMAIN + ".prishanfernando.com/")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db-id", default="")
+    ap.add_argument("--only", choices=["build", "d1", "secret", "upload", "dns"], default="")
+    args = ap.parse_args()
+    stages = [args.only] if args.only else ["build", "d1", "secret", "upload", "dns"]
+    db_id = args.db_id
+    for st in stages:
+        print(f"=== stage: {st} ===")
+        if st == "build":
+            stage_build()
+        elif st == "d1":
+            db_id = stage_d1(db_id)
+        elif st == "secret":
+            stage_secret(os.environ.get("MCP_TOKEN", ""))
+        elif st == "upload":
+            if not db_id:
+                raise SystemExit("--db-id is required for upload")
+            stage_upload(db_id)
+        elif st == "dns":
+            stage_dns()
+    print("done.")
+
+
+if __name__ == "__main__":
+    main()
