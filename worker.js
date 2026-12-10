@@ -2,14 +2,17 @@
 //
 // One ordering page per vendor. Customers browse the week's menu, build a
 // pack (pick exactly N curries), check delivery, and order with e-transfer.
-// Vendors see orders on their phone and tap through
-// awaiting_payment -> confirmed -> ready -> delivered.
+// Vendors see orders on their phone and work two independent tracks:
+// payment (awaiting_payment -> paid, or cancelled/refunded) and
+// fulfilment (received -> preparing -> ready -> delivered/picked_up).
 // A second vendor (e.g. Grandma Menu) is just another row in `vendors`.
 //
 // API: POST /actions { action, args }  (same contract as the other
 // prishanfernando.com apps). MCP: POST /mcp (Streamable HTTP, MCP
-// protocol 2025-03-26, Bearer <redacted>). Static: GET / serves the SPA,
-// GET /flyer.jpg serves the Ambula menu flyer.
+// protocol 2025-03-26, Bearer <redacted>). Static: GET / serves the SPA
+// (the vendors directory; ?vendor=<slug> opens one vendor's ordering
+// page; /admin opens the admin login), GET /flyer.jpg serves the Ambula
+// menu flyer.
 //
 // The flyer image is embedded below as base64 (FLYER_B64) by build.py;
 // worker.src.js ships with the __FLYER_B64__ placeholder.
@@ -51,23 +54,53 @@ by WhatsApp message; vendors see and process orders on their phone.
    also gets a WhatsApp message with the order details the moment it is
    placed; the Vendor view shows whether it went out (sent / failed /
    not configured).
-3. Confirm payment when the e-transfer lands (cash orders are paid on
-   delivery or pickup), mark ready, then mark delivered — or picked up
-   when the customer collects the order.
+3. Work the two tracks on each order independently. Payment:
+   awaiting_payment -> paid when the e-transfer lands (cash orders are
+   paid on delivery or pickup; a paid order can be refunded, and
+   cancelling an unpaid order cancels its payment too). Fulfilment:
+   received -> preparing -> ready -> delivered, or picked up when the
+   customer collects the order. Either track can be cancelled while the
+   order is still open.
 4. Pause ordering with one tap when sold out.
+
+## Order statuses — two independent tracks
+
+The old single status (awaiting_payment -> confirmed -> ready ->
+delivered/picked_up) is kept only for backward compatibility: the
+orders table still has a 'status' column, derived from the two tracks
+(paid -> confirmed, ready/delivered/picked_up from fulfilment,
+cancelled if either track is cancelled). The real state is
+payment_status (awaiting_payment, paid, refunded, cancelled) and
+fulfilment_status (received, preparing, ready, delivered, picked_up,
+cancelled). The MCP update_order_status tool takes payment_status
+and/or fulfilment_status; the old 'status' argument still works and
+maps to both tracks (e.g. confirmed = paid + received).
 
 ## Vendor sign-in
 
-The Vendor tab is behind a sign-in. A vendor signs in with a 6-digit
-PIN (set per vendor, stored only as a salted SHA-256 hash) or by email:
-they enter their email, get a one-time sign-in link (single use, 15
-minutes), and the link opens the Vendor tab signed in. Sessions last
-30 days (HttpOnly Secure cookie). All vendor actions — publishMenu,
-activateMenu, pauseOrdering, listOrders, updateOrderStatus, deleteOrder,
-deleteMenu, setVendorPin — reject unauthenticated calls with 401;
-customer actions (browsing the menu, placing an order) stay public.
-Prishan can rotate a vendor's PIN with the set_vendor_pin MCP tool
-(bearer-token protected) or from the Vendor tab while signed in.
+The Vendor tab is behind a sign-in. A vendor picks their business
+from the list, then signs in with a 6-digit PIN (set per vendor,
+stored only as a salted SHA-256 hash) or by email: they enter their
+email, get a one-time sign-in link (single use, 15 minutes), and the
+link opens the Vendor tab signed in. Sessions last 30 days (HttpOnly
+Secure cookie). All vendor actions — publishMenu, activateMenu,
+pauseOrdering, listOrders, updateOrderStatus, deleteOrder, deleteMenu,
+setVendorPin, updateVendorProfile — reject unauthenticated calls with
+401; customer actions (browsing the menu, placing an order) stay
+public. Prishan can rotate a vendor's PIN with the set_vendor_pin MCP
+tool (bearer-token protected) or from the Vendor tab while signed in.
+
+## Vendor profile and ordering link
+
+A signed-in vendor edits their own profile from the Vendor tab
+(Profile section): name, tagline, phone, email, e-transfer email,
+delivery area/notes and delivery centre, plus a logo (shown on their
+ordering page and in the vendors directory). Each vendor's ordering
+page has a shareable link: https://food.prishanfernando.com/?vendor=<slug>
+— the Profile section shows it with a copy button. The home page
+(https://food.prishanfernando.com/) is the vendors directory: every
+active vendor with logo, tagline and their current deal (menu label,
+packs with prices, order deadline).
 
 ## MCP tools
 
@@ -80,14 +113,15 @@ Authorization: Bearer <MCP_TOKEN>.
 
 ## Super-admin (Prishan)
 
-A discreet "Admin" link in the footer opens the admin page, gated by
-its own PIN read from the Worker secret ADMIN_PIN (set it in the
+Admin is reachable only at https://food.prishanfernando.com/admin —
+there is no Admin tab and no footer link. The page is gated by its
+own PIN read from the Worker secret ADMIN_PIN (set it in the
 Cloudflare dashboard; if unset the page says admin access isn't set
 up yet). Admin sessions are separate from vendor sessions and last 30
 days. The admin page lists all vendors, adds/edits vendors, sets or
 resets vendor PINs, pauses/resumes ordering, deactivates vendors
 (keeps their past orders), and shows orders across all vendors with
-the same detail view and Delivered / Picked up actions. The same
+the same detail view and payment/fulfilment actions. The same
 operations are exposed as MCP tools (add_vendor, update_vendor,
 set_vendor_pin, pause_ordering, deactivate_vendor, list_all_orders),
 all bearer-token protected.
@@ -167,6 +201,59 @@ const ALLOWED_MOVES = {
   picked_up: [],
   cancelled: [],
 };
+
+// Two independent tracks (2026-12-10). payment_status and
+// fulfilment_status are the real state; the old single `status` column
+// is kept for backward compatibility and derived from them.
+const PAYMENT_STATUSES = ["awaiting_payment", "paid", "refunded", "cancelled"];
+const FULFILMENT_STATUSES = ["received", "preparing", "ready", "delivered", "picked_up", "cancelled"];
+const PAYMENT_MOVES = {
+  awaiting_payment: ["paid", "cancelled"],
+  paid: ["refunded"],
+  refunded: [],
+  cancelled: [],
+};
+const FULFILMENT_MOVES = {
+  received: ["preparing", "cancelled"],
+  preparing: ["ready", "cancelled"],
+  ready: ["delivered", "picked_up", "cancelled"],
+  delivered: [],
+  picked_up: [],
+  cancelled: [],
+};
+
+// Map a legacy single status to both tracks (used when the new
+// columns are missing and for the legacy `status` argument).
+function legacyToTracks(status) {
+  switch (status) {
+    case "awaiting_payment": return { payment_status: "awaiting_payment", fulfilment_status: "received" };
+    case "confirmed": return { payment_status: "paid", fulfilment_status: "received" };
+    case "ready": return { payment_status: "paid", fulfilment_status: "ready" };
+    case "delivered": return { payment_status: "paid", fulfilment_status: "delivered" };
+    case "picked_up": return { payment_status: "paid", fulfilment_status: "picked_up" };
+    case "cancelled": return { payment_status: "cancelled", fulfilment_status: "cancelled" };
+    default: throw new Error(`Unknown status: ${status}`);
+  }
+}
+
+// Derive the legacy single status from the two tracks (best effort,
+// for the kept `status` column and old clients).
+function deriveLegacyStatus(payment, fulfilment) {
+  if (fulfilment === "cancelled" || payment === "cancelled") return "cancelled";
+  if (fulfilment === "delivered") return "delivered";
+  if (fulfilment === "picked_up") return "picked_up";
+  if (fulfilment === "ready") return "ready";
+  if (payment === "paid" || payment === "refunded") return "confirmed";
+  return "awaiting_payment";
+}
+
+function validateTrackMove(track, from, to) {
+  if (from === to) return; // idempotent no-op
+  const moves = track === "payment" ? PAYMENT_MOVES : FULFILMENT_MOVES;
+  if (!(moves[from] || []).includes(to)) {
+    throw new Error(`Cannot move ${track} from ${from} to ${to}`);
+  }
+}
 
 function money(cents) {
   return `$${(cents / 100).toFixed(2)}`;
@@ -459,6 +546,7 @@ function orderNumberFor(vendor, id) {
 }
 
 function rowToOrder(o) {
+  const tracks = legacyToTracks(o.status);
   return {
     id: o.id,
     order_number: o.order_number,
@@ -474,6 +562,8 @@ function rowToOrder(o) {
     delivery_in_zone: o.delivery_in_zone,
     total_cents: o.total_cents,
     status: o.status,
+    payment_status: o.payment_status || tracks.payment_status,
+    fulfilment_status: o.fulfilment_status || tracks.fulfilment_status,
     is_example: Boolean(o.is_example),
     fulfilment: o.fulfilment || "delivery",
     payment_method: o.payment_method || "etransfer",
@@ -531,6 +621,7 @@ async function getVendorPage(db, args, env) {
       delivery_area: vendor.delivery_area,
       delivery_radius_km: vendor.delivery_radius_km,
       delivery_center: vendor.delivery_center,
+      logo_b64: vendor.logo_b64 || null,
       ordering_paused: Boolean(vendor.ordering_paused),
     },
     menu: menu
@@ -578,10 +669,66 @@ async function listVendors(db, args) {
       name: v.name,
       tagline: v.tagline,
       phone: v.phone,
+      logo_b64: v.logo_b64 || null,
+      has_email: Boolean(v.email),
       delivery_area: v.delivery_area,
       ordering_paused: Boolean(v.ordering_paused),
       active: Boolean(v.active),
     })),
+  };
+}
+
+// Vendors directory (the home page): every active vendor with logo,
+// tagline and their CURRENT deal — active menu label, packs with
+// prices, deadline and whether ordering is open. Public.
+async function getDirectory(db, args, env) {
+  const rows = await qAll(db, "SELECT * FROM vendors WHERE active = 1 ORDER BY id");
+  const now = Date.now();
+  const vendors = [];
+  for (const v of rows) {
+    const menu = await getCurrentMenu(db, v.id);
+    let packs = [];
+    if (menu) {
+      packs = await qAll(
+        db,
+        "SELECT id, name, dish_count, price_cents, freebies FROM packs WHERE menu_id = ? ORDER BY dish_count",
+        [menu.id],
+      );
+    }
+    vendors.push({
+      id: v.id,
+      slug: v.slug,
+      name: v.name,
+      tagline: v.tagline,
+      phone: v.phone,
+      logo_b64: v.logo_b64 || null,
+      has_email: Boolean(v.email),
+      delivery_area: v.delivery_area,
+      ordering_paused: Boolean(v.ordering_paused),
+      menu: menu
+        ? {
+            id: menu.id,
+            label: menu.label,
+            menu_date: menu.menu_date,
+            deadline_at: menu.deadline_at,
+            ordering_open: Boolean(!v.ordering_paused && Date.parse(menu.deadline_at) > now),
+            packs: packs.map((p) => ({
+              id: p.id,
+              name: p.name,
+              dish_count: p.dish_count,
+              price_cents: p.price_cents,
+              freebies: p.freebies,
+            })),
+          }
+        : null,
+    });
+  }
+  return {
+    vendors,
+    server_now: new Date(now).toISOString(),
+    // Feature flags for the login UI (public, low sensitivity).
+    email_signin_available: Boolean(env && env.RESEND_API_KEY),
+    admin_setup: Boolean(env && env.ADMIN_PIN),
   };
 }
 
@@ -670,8 +817,9 @@ async function placeOrder(db, args, env) {
     `INSERT INTO orders
        (order_number, vendor_id, menu_id, pack_id, customer_name, customer_phone,
         address, postal_code, notes, delivery_in_zone, total_cents, status,
+        payment_status, fulfilment_status,
         fulfilment, payment_method)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'awaiting_payment', 'awaiting_payment', 'received', ?, ?)`,
     [
       "TMP",
       vendor.id,
@@ -720,6 +868,8 @@ async function placeOrder(db, args, env) {
     delivery_in_zone: zone === null ? 1 : zone,
     total_cents: totalCents,
     status: "awaiting_payment",
+    payment_status: "awaiting_payment",
+    fulfilment_status: "received",
     fulfilment,
     payment_method: paymentMethod,
     dishes: [
@@ -759,23 +909,27 @@ async function listOrders(db, args, env, auth) {
   if (status !== null && !ORDER_STATUSES.includes(status)) {
     throw new Error(`Unknown status: ${status}`);
   }
-  const rows = status
-    ? await qAll(
-        db,
-        `SELECT o.*, p.name AS pack_name, v.name AS vendor_name, v.slug AS vendor_slug FROM orders o
-         JOIN packs p ON p.id = o.pack_id
-         JOIN vendors v ON v.id = o.vendor_id
-         WHERE o.vendor_id = ? AND o.status = ? ORDER BY o.id DESC`,
-        [vendor.id, status],
-      )
-    : await qAll(
-        db,
-        `SELECT o.*, p.name AS pack_name, v.name AS vendor_name, v.slug AS vendor_slug FROM orders o
-         JOIN packs p ON p.id = o.pack_id
-         JOIN vendors v ON v.id = o.vendor_id
-         WHERE o.vendor_id = ? ORDER BY o.id DESC`,
-        [vendor.id],
-      );
+  const payment = args.payment_status === undefined || args.payment_status === null ? null : reqStr(args.payment_status, "payment_status", 50);
+  if (payment !== null && !PAYMENT_STATUSES.includes(payment)) {
+    throw new Error(`Unknown payment_status: ${payment}`);
+  }
+  const fulfil = args.fulfilment_status === undefined || args.fulfilment_status === null ? null : reqStr(args.fulfilment_status, "fulfilment_status", 50);
+  if (fulfil !== null && !FULFILMENT_STATUSES.includes(fulfil)) {
+    throw new Error(`Unknown fulfilment_status: ${fulfil}`);
+  }
+  const conds = ["o.vendor_id = ?"];
+  const params = [vendor.id];
+  if (status !== null) { conds.push("o.status = ?"); params.push(status); }
+  if (payment !== null) { conds.push("o.payment_status = ?"); params.push(payment); }
+  if (fulfil !== null) { conds.push("o.fulfilment_status = ?"); params.push(fulfil); }
+  const rows = await qAll(
+    db,
+    `SELECT o.*, p.name AS pack_name, v.name AS vendor_name, v.slug AS vendor_slug FROM orders o
+     JOIN packs p ON p.id = o.pack_id
+     JOIN vendors v ON v.id = o.vendor_id
+     WHERE ${conds.join(" AND ")} ORDER BY o.id DESC`,
+    params,
+  );
   const orders = [];
   for (const r of rows) {
     const o = rowToOrder(r);
@@ -788,16 +942,50 @@ async function listOrders(db, args, env, auth) {
 async function updateOrderStatus(db, args, env, auth) {
   const vendor = await authorizeVendor(db, args, auth);
   const orderId = reqInt(args.order_id, "order_id");
-  const status = reqStr(args.status, "status", 50);
-  if (!ORDER_STATUSES.includes(status)) throw new Error(`Unknown status: ${status}`);
   const order = await qFirst(db, "SELECT * FROM orders WHERE id = ?", [orderId]);
   if (!order) throw new Error(`Unknown order: ${orderId}`);
   if (order.vendor_id !== vendor.id) throw err401("Unauthorized: vendor sign-in required");
-  const allowed = ALLOWED_MOVES[order.status] || [];
-  if (!allowed.includes(status)) {
-    throw new Error(`Cannot move an order from ${order.status} to ${status}`);
+  const cur = legacyToTracks(order.status);
+  let newPayment = order.payment_status || cur.payment_status;
+  let newFulfil = order.fulfilment_status || cur.fulfilment_status;
+  let changed = false;
+  // Legacy single status (old MCP clients and old app versions): map
+  // to both tracks. Validated against the OLD machine, so old clients
+  // keep exactly their old behaviour (e.g. confirmed -> delivered
+  // without a separate ready step). A paid order cancelled this way
+  // becomes refunded — the money goes back.
+  if (args.status !== undefined && args.status !== null) {
+    const legacy = reqStr(args.status, "status", 50);
+    if (!ORDER_STATUSES.includes(legacy)) throw new Error(`Unknown status: ${legacy}`);
+    const allowed = ALLOWED_MOVES[order.status] || [];
+    if (!allowed.includes(legacy)) {
+      throw new Error(`Cannot move an order from ${order.status} to ${legacy}`);
+    }
+    const t = legacyToTracks(legacy);
+    newPayment = legacy === "cancelled" && newPayment === "paid" ? "refunded" : t.payment_status;
+    newFulfil = t.fulfilment_status;
+    changed = true;
   }
-  await qRun(db, "UPDATE orders SET status = ? WHERE id = ?", [status, orderId]);
+  if (args.payment_status !== undefined && args.payment_status !== null) {
+    const p = reqStr(args.payment_status, "payment_status", 50);
+    if (!PAYMENT_STATUSES.includes(p)) throw new Error(`Unknown payment_status: ${p}`);
+    validateTrackMove("payment", newPayment, p);
+    newPayment = p;
+    changed = true;
+  }
+  if (args.fulfilment_status !== undefined && args.fulfilment_status !== null) {
+    const f = reqStr(args.fulfilment_status, "fulfilment_status", 50);
+    if (!FULFILMENT_STATUSES.includes(f)) throw new Error(`Unknown fulfilment_status: ${f}`);
+    validateTrackMove("fulfilment", newFulfil, f);
+    newFulfil = f;
+    changed = true;
+  }
+  if (!changed) throw new Error("Nothing to update — give payment_status, fulfilment_status, or the legacy status");
+  // Cancelling the order also cancels an unpaid payment (nothing was
+  // taken yet). A paid order stays paid until it is refunded.
+  if (newFulfil === "cancelled" && newPayment === "awaiting_payment") newPayment = "cancelled";
+  const legacy = deriveLegacyStatus(newPayment, newFulfil);
+  await qRun(db, "UPDATE orders SET payment_status = ?, fulfilment_status = ?, status = ? WHERE id = ?", [newPayment, newFulfil, legacy, orderId]);
   const updated = await qFirst(
     db,
     "SELECT o.*, p.name AS pack_name, v.name AS vendor_name, v.slug AS vendor_slug FROM orders o JOIN packs p ON p.id = o.pack_id JOIN vendors v ON v.id = o.vendor_id WHERE o.id = ?",
@@ -1006,6 +1194,75 @@ async function setVendorPin(db, args, env, auth) {
   return { slug: vendor.slug, pin_set: true };
 }
 
+// Who is signed in right now (vendor session cookie)? Returns the
+// vendor or null — the Vendor tab uses this to skip the login picker
+// when a session is already valid. Public endpoint, no slug needed.
+async function whoAmI(db, args, env, auth) {
+  if (!auth || !auth.vendor) return { vendor: null };
+  const v = await qFirst(db, "SELECT * FROM vendors WHERE id = ?", [auth.vendor.vendorId]);
+  if (!v) return { vendor: null };
+  return { vendor: { id: v.id, slug: v.slug, name: v.name } };
+}
+
+// The signed-in vendor's own record (for the Profile section).
+async function getMyVendor(db, args, env, auth) {
+  const vendor = await authorizeVendor(db, args, auth);
+  return { vendor: vendorPublic(vendor) };
+}
+
+// A vendor edits their own profile: name, tagline, phone, email,
+// e-transfer email, delivery area/centre/radius, and optionally a
+// logo (data:image/... URL, downscaled client-side to ~400px). A
+// vendor session can only edit its own vendor; MCP/admin can edit any.
+async function updateVendorProfile(db, args, env, auth) {
+  const vendor = await authorizeVendor(db, args, auth);
+  const sets = [];
+  const params = [];
+  const changed = [];
+  const strField = (field, max) => {
+    if (args[field] === undefined || args[field] === null) return;
+    sets.push(`${field} = ?`);
+    params.push(optStr(args[field], max));
+    changed.push(field);
+  };
+  if (args.name !== undefined && args.name !== null) {
+    sets.push("name = ?");
+    params.push(reqStr(args.name, "name", 200));
+    changed.push("name");
+  }
+  strField("tagline", 500);
+  strField("phone", 50);
+  if (args.email !== undefined && args.email !== null) {
+    const email = optStr(args.email, 200);
+    if (email && !email.includes("@")) throw new Error("email must contain @");
+    sets.push("email = ?");
+    params.push(email);
+    changed.push("email");
+  }
+  strField("etransfer_email", 200);
+  strField("delivery_area", 500);
+  strField("delivery_center", 200);
+  if (args.delivery_radius_km !== undefined && args.delivery_radius_km !== null) {
+    sets.push("delivery_radius_km = ?");
+    params.push(reqInt(args.delivery_radius_km, "delivery_radius_km"));
+    changed.push("delivery_radius_km");
+  }
+  if (args.logo_b64 !== undefined && args.logo_b64 !== null) {
+    const logo = optStr(args.logo_b64, 300000);
+    if (logo && (!logo.startsWith("data:image/") || logo.length > 200000)) {
+      throw new Error("logo_b64 must be a data:image/... URL under 200000 characters");
+    }
+    sets.push("logo_b64 = ?");
+    params.push(logo);
+    changed.push("logo_b64");
+  }
+  if (!sets.length) throw new Error("Nothing to update");
+  params.push(vendor.id);
+  await qRun(db, `UPDATE vendors SET ${sets.join(", ")} WHERE id = ?`, params);
+  const updated = await qFirst(db, "SELECT * FROM vendors WHERE id = ?", [vendor.id]);
+  return { vendor: vendorPublic(updated) };
+}
+
 // ---------- Super-admin actions ----------
 
 async function adminLogin(db, args, env) {
@@ -1040,6 +1297,7 @@ function vendorPublic(v) {
     delivery_area: v.delivery_area,
     delivery_radius_km: v.delivery_radius_km,
     delivery_center: v.delivery_center,
+    logo_b64: v.logo_b64 || null,
     ordering_paused: Boolean(v.ordering_paused),
     active: Boolean(v.active),
     has_pin: Boolean(v.pin_hash),
@@ -1138,6 +1396,15 @@ async function adminUpdateVendor(db, args, env, auth) {
   strField("etransfer_email", 200);
   strField("delivery_area", 500);
   strField("delivery_center", 200);
+  if (args.logo_b64 !== undefined && args.logo_b64 !== null) {
+    const logo = optStr(args.logo_b64, 300000);
+    if (logo && (!logo.startsWith("data:image/") || logo.length > 200000)) {
+      throw new Error("logo_b64 must be a data:image/... URL under 200000 characters");
+    }
+    sets.push("logo_b64 = ?");
+    params.push(logo);
+    changed.push("logo_b64");
+  }
   if (args.delivery_radius_km !== undefined && args.delivery_radius_km !== null) {
     sets.push("delivery_radius_km = ?");
     params.push(reqInt(args.delivery_radius_km, "delivery_radius_km"));
@@ -1190,23 +1457,28 @@ async function adminListOrders(db, args, env, auth) {
   if (status !== null && !ORDER_STATUSES.includes(status)) {
     throw new Error(`Unknown status: ${status}`);
   }
-  const rows = status
-    ? await qAll(
-        db,
-        `SELECT o.*, p.name AS pack_name, v.name AS vendor_name, v.slug AS vendor_slug FROM orders o
-         JOIN packs p ON p.id = o.pack_id
-         JOIN vendors v ON v.id = o.vendor_id
-         WHERE o.status = ? ORDER BY o.id DESC LIMIT 200`,
-        [status],
-      )
-    : await qAll(
-        db,
-        `SELECT o.*, p.name AS pack_name, v.name AS vendor_name, v.slug AS vendor_slug FROM orders o
-         JOIN packs p ON p.id = o.pack_id
-         JOIN vendors v ON v.id = o.vendor_id
-         ORDER BY o.id DESC LIMIT 200`,
-        [],
-      );
+  const payment = args.payment_status === undefined || args.payment_status === null ? null : reqStr(args.payment_status, "payment_status", 50);
+  if (payment !== null && !PAYMENT_STATUSES.includes(payment)) {
+    throw new Error(`Unknown payment_status: ${payment}`);
+  }
+  const fulfil = args.fulfilment_status === undefined || args.fulfilment_status === null ? null : reqStr(args.fulfilment_status, "fulfilment_status", 50);
+  if (fulfil !== null && !FULFILMENT_STATUSES.includes(fulfil)) {
+    throw new Error(`Unknown fulfilment_status: ${fulfil}`);
+  }
+  const conds = [];
+  const params = [];
+  if (status !== null) { conds.push("o.status = ?"); params.push(status); }
+  if (payment !== null) { conds.push("o.payment_status = ?"); params.push(payment); }
+  if (fulfil !== null) { conds.push("o.fulfilment_status = ?"); params.push(fulfil); }
+  const where = conds.length ? `WHERE ${conds.join(" AND ")}` : "";
+  const rows = await qAll(
+    db,
+    `SELECT o.*, p.name AS pack_name, v.name AS vendor_name, v.slug AS vendor_slug FROM orders o
+     JOIN packs p ON p.id = o.pack_id
+     JOIN vendors v ON v.id = o.vendor_id
+     ${where} ORDER BY o.id DESC LIMIT 200`,
+    params,
+  );
   const orders = [];
   for (const r of rows) {
     const o = rowToOrder(r);
@@ -1240,6 +1512,7 @@ async function adminListAuditLog(db, args, env, auth) {
 const ACTIONS = {
   // Customer (public)
   getVendorPage,
+  getDirectory,
   listVendors,
   placeOrder,
   // Vendor sign-in (public endpoints)
@@ -1247,7 +1520,10 @@ const ACTIONS = {
   requestMagicLink,
   verifyMagicLink,
   logout,
+  whoAmI,
   // Vendor (session, MCP bearer or admin)
+  getMyVendor,
+  updateVendorProfile,
   listOrders,
   publishMenu,
   setOrderingPaused,
@@ -1334,7 +1610,7 @@ const TOOLS = [
   {
     name: "place_order",
     description:
-      "Place an order for a vendor's current menu. dish_ids must list exactly as many curries as the pack includes (5 for the 5-curries pack, 7 for the all-7 pack). Optional fulfilment: delivery (default, needs an address) or pickup (no address needed — the customer collects the order). Optional payment_method: etransfer (default — the result gives the vendor's e-transfer email and the order number to put in the transfer message) or cash (pay in cash on delivery/pickup, no e-transfer details). The order starts as awaiting_payment until the vendor confirms the transfer arrived. If WhatsApp is configured, the vendor also gets a WhatsApp message with the order details; the order result reports its delivery status (sent / failed / not_configured).",
+      "Place an order for a vendor's current menu. dish_ids must list exactly as many curries as the pack includes (5 for the 5-curries pack, 7 for the all-7 pack). Optional fulfilment: delivery (default, needs an address) or pickup (no address needed — the customer collects the order). Optional payment_method: etransfer (default — the result gives the vendor's e-transfer email and the order number to put in the transfer message) or cash (pay in cash on delivery/pickup, no e-transfer details). The order starts with payment awaiting_payment and fulfilment received until the vendor confirms the transfer arrived. If WhatsApp is configured, the vendor also gets a WhatsApp message with the order details; the order result reports its delivery status (sent / failed / not_configured).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1386,37 +1662,45 @@ const TOOLS = [
   {
     name: "list_orders",
     description:
-      "List a vendor's orders, newest first, with customer, pack, dishes picked, address, phone, total, fulfilment (delivery/pickup), payment method (etransfer/cash) and status. Optionally filter by status: awaiting_payment, confirmed, ready, delivered, picked_up, cancelled.",
+      "List a vendor's orders, newest first, with customer, pack, dishes picked, address, phone, total, fulfilment (delivery/pickup), payment method (etransfer/cash), payment_status (awaiting_payment, paid, refunded, cancelled) and fulfilment_status (received, preparing, ready, delivered, picked_up, cancelled). Optionally filter by payment_status, fulfilment_status, or the legacy single status.",
     inputSchema: {
       type: "object",
       properties: {
         vendor_slug: { type: "string" },
-        status: { type: "string", enum: ORDER_STATUSES },
+        payment_status: { type: "string", enum: PAYMENT_STATUSES },
+        fulfilment_status: { type: "string", enum: FULFILMENT_STATUSES },
+        status: { type: "string", enum: ORDER_STATUSES, description: "Legacy single status filter" },
       },
       required: ["vendor_slug"],
     },
     spec: {
       vendor_slug: { type: "string", required: true },
+      payment_status: { type: "string", required: false },
+      fulfilment_status: { type: "string", required: false },
       status: { type: "string", required: false },
     },
-    mapArgs: (a) => ({ slug: a.vendor_slug, status: a.status }),
+    mapArgs: (a) => ({ slug: a.vendor_slug, payment_status: a.payment_status, fulfilment_status: a.fulfilment_status, status: a.status }),
     action: "listOrders",
   },
   {
     name: "update_order_status",
     description:
-      "Move an order through awaiting_payment -> confirmed -> ready -> delivered, or picked_up when the customer collects it (delivered/picked_up are also allowed straight from confirmed). Cancel from awaiting_payment or confirmed. Confirm payment when the customer's e-transfer arrives; cash orders are paid on delivery or pickup.",
+      "Update an order's payment and/or fulfilment status, independently. Payment: awaiting_payment -> paid when the customer's e-transfer arrives (cash orders are paid on delivery or pickup); a paid order can be refunded; cancelling an unpaid order also cancels its payment. Fulfilment: received -> preparing -> ready -> delivered, or picked_up when the customer collects it; cancel while the order is still open. Give payment_status and/or fulfilment_status. The legacy single `status` still works and maps to both tracks (awaiting_payment = unpaid + received, confirmed = paid + received, ready = paid + ready, delivered/picked_up = paid + delivered/picked_up, cancelled = cancelled on both; cancelling a paid order this way refunds it).",
     inputSchema: {
       type: "object",
       properties: {
         order_id: { type: "integer" },
-        status: { type: "string", enum: ORDER_STATUSES },
+        payment_status: { type: "string", enum: PAYMENT_STATUSES },
+        fulfilment_status: { type: "string", enum: FULFILMENT_STATUSES },
+        status: { type: "string", enum: ORDER_STATUSES, description: "Legacy single status — maps to both tracks" },
       },
-      required: ["order_id", "status"],
+      required: ["order_id"],
     },
     spec: {
       order_id: { type: "integer", required: true },
-      status: { type: "string", required: true },
+      payment_status: { type: "string", required: false },
+      fulfilment_status: { type: "string", required: false },
+      status: { type: "string", required: false },
     },
     action: "updateOrderStatus",
   },
@@ -1542,7 +1826,7 @@ const TOOLS = [
   {
     name: "update_vendor",
     description:
-      "Edit a vendor's details (name, slug, phone, email, delivery area, e-transfer email, tagline, ordering_paused, active). Only the fields given are changed. Identify the vendor by vendor_slug or vendor_id.",
+      "Edit a vendor's details (name, slug, phone, email, delivery area, e-transfer email, tagline, logo_b64 data:image/... URL, ordering_paused, active). Only the fields given are changed. Identify the vendor by vendor_slug or vendor_id.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1557,6 +1841,7 @@ const TOOLS = [
         delivery_center: { type: "string" },
         etransfer_email: { type: "string" },
         tagline: { type: "string" },
+        logo_b64: { type: "string", description: "data:image/... URL of the vendor logo, shown on their ordering page and in the directory" },
         ordering_paused: { type: "boolean" },
         active: { type: "boolean" },
       },
@@ -1574,6 +1859,7 @@ const TOOLS = [
       delivery_center: { type: "string", required: false },
       etransfer_email: { type: "string", required: false },
       tagline: { type: "string", required: false },
+      logo_b64: { type: "string", required: false },
       ordering_paused: { type: "boolean", required: false },
       active: { type: "boolean", required: false },
     },
@@ -1595,13 +1881,21 @@ const TOOLS = [
   {
     name: "list_all_orders",
     description:
-      "List orders across ALL vendors, newest first, with the vendor name on each order. Optionally filter by status: awaiting_payment, confirmed, ready, delivered, picked_up, cancelled.",
+      "List orders across ALL vendors, newest first, with the vendor name on each order. Optionally filter by payment_status, fulfilment_status, or the legacy single status.",
     inputSchema: {
       type: "object",
-      properties: { status: { type: "string", enum: ORDER_STATUSES } },
+      properties: {
+        payment_status: { type: "string", enum: PAYMENT_STATUSES },
+        fulfilment_status: { type: "string", enum: FULFILMENT_STATUSES },
+        status: { type: "string", enum: ORDER_STATUSES, description: "Legacy single status filter" },
+      },
       required: [],
     },
-    spec: { status: { type: "string", required: false } },
+    spec: {
+      payment_status: { type: "string", required: false },
+      fulfilment_status: { type: "string", required: false },
+      status: { type: "string", required: false },
+    },
     action: "adminListOrders",
   },
   {
@@ -1788,7 +2082,7 @@ function pageHtml() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Ambula — Sri Lankan Food Ordering</title>
+<title>Sri Lankan Food Ordering</title>
 <style>
 :root{--green:#1d4d2b;--green2:#2c6b3f;--cream:#faf6ee;--card:#fffdf7;--ink:#26221a;--muted:#6f6a5c;--red:#b3341f;--gold:#d9a441;--line:#e5dcc8;--ok:#1e7a34}
 *{box-sizing:border-box}
@@ -1825,7 +2119,7 @@ header .phone a{color:#ffe9a8;text-decoration:none}
 .notice{background:#fff4d6;border:1px solid var(--gold);border-radius:10px;padding:10px;margin-top:10px;font-size:14px;display:none}
 .notice.show{display:block}
 label{display:block;font-size:13px;font-weight:600;margin-top:12px}
-input[type=text],input[type=tel],input[type=date],input[type=datetime-local],input[type=number],textarea,select{width:100%;padding:11px;border:1px solid #c9c0a8;border-radius:10px;font-size:16px;margin-top:4px;background:#fff;font-family:inherit}
+input[type=text],input[type=tel],input[type=password],input[type=date],input[type=datetime-local],input[type=number],textarea,select{width:100%;padding:11px;border:1px solid #c9c0a8;border-radius:10px;font-size:16px;margin-top:4px;background:#fff;font-family:inherit}
 textarea{min-height:90px}
 button.btn{display:block;width:100%;padding:14px;border:0;border-radius:12px;background:var(--green);color:#fff;font-size:17px;font-weight:700;margin-top:16px;cursor:pointer}
 button.btn:disabled{background:#9a958a;cursor:not-allowed}
@@ -1856,6 +2150,10 @@ input[type=file]{font-size:15px;padding:8px 0}
 .st-delivered{background:#dcfce7;color:#166534}
 .st-picked_up{background:#cffafe;color:#155e75}
 .st-cancelled{background:#fee2e2;color:#991b1b}
+.st-paid{background:#dcfce7;color:#166534}
+.st-refunded{background:#e9d5ff;color:#6b21a8}
+.st-received{background:#dbeafe;color:#1d4ed8}
+.st-preparing{background:#fef3c7;color:#92400e}
 .etransfer{background:#eef6ee;border:1px solid var(--green);border-radius:12px;padding:14px;margin-top:14px}
 .etransfer .email{font-size:19px;font-weight:800;word-break:break-all}
 .placeholder-note{background:#fff4d6;border:1px solid var(--gold);border-radius:8px;padding:8px;margin-top:8px;font-size:13px}
@@ -1869,37 +2167,59 @@ footer a{color:var(--muted);text-decoration:none}
 .audit .a-act{font-weight:700}
 .audit .a-who{color:var(--muted)}
 .vsub{color:var(--muted);font-size:13px}
+.vhead{display:flex;gap:12px;align-items:flex-start}
+.vlogo{width:56px;height:56px;border-radius:12px;object-fit:cover;flex:none;background:#e5dcc8}
+.vlogo-ph{display:flex;align-items:center;justify-content:center;background:var(--green);color:#fff;font-size:28px;font-weight:800}
+.vlogo-lg{width:96px;height:96px}
+.vcard{display:flex;gap:12px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:10px;cursor:pointer}
+.vinfo{flex:1;min-width:0}
+.vname{font-size:18px;font-weight:800}
+.vdeal{font-weight:700;margin-top:4px}
+.vpacks{color:var(--muted);font-size:14px}
+.vdead{font-size:13px;color:var(--red);font-weight:700;margin-top:2px}
+.osec{margin-top:10px}
+.olab{font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.track{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.tlab{font-size:13px;font-weight:700;color:var(--muted)}
+button.btn.abtn{width:auto;flex:1;min-width:120px;padding:12px 8px;font-size:15px;margin-top:0}
+.share-row{display:flex;gap:8px;align-items:flex-start}
+.share-row input{flex:1;min-width:0}
+.share-row .btn{width:auto;margin-top:4px;flex:none}
+body.admin-route .tabs{display:none}
+body.admin-route footer{display:none}
 </style>
 </head>
 <body>
 <header>
-  <h1>Ambula</h1>
-  <div class="tag">The Taste of Ceylon Authentic Food</div>
-  <div class="phone">Order by phone: <a href="tel:+17788344261">778-834-4261</a></div>
+  <h1>Sri Lankan Food Ordering</h1>
+  <div class="tag">Home food from Sri Lankan vendors in BC, Canada</div>
 </header>
 <div class="wrap">
-  <div id="view-order"></div>
+  <div id="view-home"></div>
+  <div id="view-order" style="display:none"></div>
   <div id="view-vendor" style="display:none"></div>
   <div id="view-admin" style="display:none"></div>
-  <footer>Built for the vendors of SriLankan FOOD in BC, Canada.<br><a href="#" onclick="showTab('admin');return false">Admin</a></footer>
+  <footer>Built for the vendors of SriLankan FOOD in BC, Canada.</footer>
 </div>
 <nav class="tabs">
-  <button id="tab-order" class="sel" onclick="showTab('order')">Order</button>
+  <button id="tab-home" class="sel" onclick="showTab('home')">Vendors</button>
   <button id="tab-vendor" onclick="showTab('vendor')">Vendor</button>
 </nav>
 <script>
-var state = { data: null, packId: null, dishes: {}, extras: {}, zoneMsg: '', zone: null, orders: [], filter: 'all', clockOffset: 0, fulfilment: 'delivery', payMethod: 'etransfer', form: {}, detailId: null, pub: null, pubOpen: false, confirmDeleteId: null, adminDetail: false, admin: { loggedIn: false, vendors: [], orders: [], audit: [], filter: 'all', detailId: null, showAdd: false, editingId: null, pinForId: null, add: {}, edit: {}, notice: '' } };
+var state = { data: null, directory: null, dirNotice: '', vendorSlug: null, vendor: null, loginVendor: null, vendorSection: 'orders', profile: null, profileLogo: undefined, profileNotice: '', packId: null, dishes: {}, extras: {}, zoneMsg: '', zone: null, orders: [], filter: 'all', clockOffset: 0, ticking: false, fulfilment: 'delivery', payMethod: 'etransfer', form: {}, detailId: null, pub: null, pubOpen: false, confirmDeleteId: null, adminDetail: false, admin: { loggedIn: false, vendors: [], orders: [], audit: [], filter: 'all', detailId: null, showAdd: false, editingId: null, pinForId: null, add: {}, edit: {}, notice: '' } };
 function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function api(action, args) {
   return fetch('/actions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: action, args: args || {} }) })
     .then(function (r) { return r.json().then(function (j) { if (!j.ok) { var e = new Error(j.error || 'Request failed'); e.status = r.status; throw e; } return j; }); });
 }
 function showTab(t) {
+  document.getElementById('view-home').style.display = t === 'home' ? '' : 'none';
   document.getElementById('view-order').style.display = t === 'order' ? '' : 'none';
   document.getElementById('view-vendor').style.display = t === 'vendor' ? '' : 'none';
   document.getElementById('view-admin').style.display = t === 'admin' ? '' : 'none';
-  document.getElementById('tab-order').className = t === 'order' ? 'sel' : '';
+  document.getElementById('tab-home').className = (t === 'home' || t === 'order') ? 'sel' : '';
   document.getElementById('tab-vendor').className = t === 'vendor' ? 'sel' : '';
+  if (t === 'home' && !state.directory) loadDirectory();
   if (t === 'vendor') loadVendor();
   if (t === 'admin') loadAdmin();
 }
@@ -1915,33 +2235,112 @@ function selPack() { return (state.data ? state.data.packs : []).find(function (
 function pickedCount() { return Object.keys(state.dishes).length; }
 
 function load() {
-  api('getVendorPage', { slug: 'ambula' }).then(function (j) {
+  // Magic-link sign-in works from any URL: verify first, then open the
+  // Vendor tab (loadVendor picks up the new session).
+  var q = new URLSearchParams(location.search);
+  var token = q.get('token');
+  if (token) {
+    api('verifyMagicLink', { token: token }).then(function () {
+      history.replaceState(null, '', location.pathname);
+      showTab('vendor');
+    }).catch(function () {
+      history.replaceState(null, '', location.pathname);
+      showTab('vendor');
+    });
+    return;
+  }
+  // Admin lives only at /admin — no tab, no footer link.
+  var path = location.pathname;
+  if (path === '/admin' || path === '/admin/') {
+    document.body.classList.add('admin-route');
+    api('getDirectory', {}).then(function (j) {
+      state.directory = j;
+      state.data = { admin_setup: j.admin_setup, email_signin_available: j.email_signin_available };
+      showTab('admin');
+    }).catch(function (e) {
+      document.getElementById('view-admin').innerHTML = '<div class="card"><h2>Admin</h2><p class="muted">' + esc(e.message) + '</p></div>';
+      showTab('admin');
+    });
+    return;
+  }
+  var slug = q.get('vendor');
+  if (slug) { loadVendorPage(slug); return; }
+  loadDirectory();
+}
+function loadDirectory() {
+  api('getDirectory', {}).then(function (j) {
+    state.directory = j;
+    renderHome();
+    showTab('home');
+  }).catch(function (e) {
+    document.getElementById('view-home').innerHTML = '<div class="card"><h2>Could not load vendors</h2><p class="muted">' + esc(e.message) + '</p></div>';
+    showTab('home');
+  });
+}
+function loadVendorPage(slug) {
+  api('getVendorPage', { slug: slug }).then(function (j) {
     state.data = j;
+    state.vendorSlug = slug;
     state.clockOffset = Date.parse(j.server_now) - Date.now();
+    state.packId = null; state.dishes = {}; state.extras = {}; state.form = {};
     var first = j.packs[0];
     if (first) { state.packId = first.id; }
     if (selPack() && selPack().dish_count === 7) {
       curries().forEach(function (d) { state.dishes[d.id] = true; });
     }
+    document.title = j.vendor.name + ' — Sri Lankan Food Ordering';
     renderOrder();
-    setInterval(tick, 1000);
+    if (!state.ticking) { state.ticking = true; setInterval(tick, 1000); }
     tick();
-    checkMagicToken();
-  }).catch(function (e) {
-    document.getElementById('view-order').innerHTML = '<div class="card"><h2>Could not load the menu</h2><p class="muted">' + esc(e.message) + '</p></div>';
+    showTab('order');
+  }).catch(function () {
+    // Unknown or deactivated vendor: fall back to the directory.
+    state.dirNotice = 'That vendor is not available right now.';
+    loadDirectory();
   });
 }
-function checkMagicToken() {
-  var q = new URLSearchParams(location.search);
-  var token = q.get('token');
-  if (!token) return;
-  api('verifyMagicLink', { token: token }).then(function () {
-    history.replaceState(null, '', location.pathname);
-    showTab('vendor');
-  }).catch(function () {
-    history.replaceState(null, '', location.pathname);
-    showTab('vendor');
+function openVendor(slug) {
+  history.pushState(null, '', '/?vendor=' + encodeURIComponent(slug));
+  loadVendorPage(slug);
+  window.scrollTo(0, 0);
+}
+function backToDirectory() {
+  history.pushState(null, '', '/');
+  document.title = 'Sri Lankan Food Ordering';
+  loadDirectory();
+  window.scrollTo(0, 0);
+}
+window.addEventListener('popstate', function () { load(); });
+function renderHome() {
+  var dir = state.directory;
+  var h = '';
+  if (state.dirNotice) { h += '<div class="notice show">' + esc(state.dirNotice) + '</div>'; state.dirNotice = ''; }
+  h += '<div class="card"><h2>This week\\'s specials</h2><p class="muted">Home food from Sri Lankan vendors in BC, Canada. Tap a vendor to see their menu and order.</p></div>';
+  if (!dir || !dir.vendors.length) {
+    h += '<div class="card"><p class="muted">No vendors yet.</p></div>';
+    document.getElementById('view-home').innerHTML = h;
+    return;
+  }
+  dir.vendors.forEach(function (v) {
+    h += '<div class="vcard" onclick="openVendor(\\'' + v.slug + '\\')">';
+    if (v.logo_b64) h += '<img class="vlogo" src="' + v.logo_b64 + '" alt="">';
+    else h += '<div class="vlogo vlogo-ph">' + esc(v.name.charAt(0)) + '</div>';
+    h += '<div class="vinfo"><div class="vname">' + esc(v.name) + '</div>'
+      + '<div class="vsub">' + esc(v.tagline || '') + '</div>';
+    if (v.menu) {
+      h += '<div class="vdeal">' + esc(v.menu.label) + ' · ' + esc(fmtDate(v.menu.menu_date)) + '</div>'
+        + '<div class="vpacks">' + v.menu.packs.map(function (p) { return esc(p.name) + ' ' + money(p.price_cents); }).join(' · ') + '</div>'
+        + (v.ordering_paused
+          ? '<div class="vdead">Ordering paused</div>'
+          : v.menu.ordering_open
+            ? '<div class="vdead">Order by ' + esc(new Date(v.menu.deadline_at).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })) + '</div>'
+            : '<div class="vdead">Orders closed for this week</div>');
+    } else {
+      h += '<div class="vsub">No menu this week yet.</div>';
+    }
+    h += '</div></div>';
   });
+  document.getElementById('view-home').innerHTML = h;
 }
 function tick() {
   var el = document.getElementById('countdown');
@@ -1960,10 +2359,19 @@ function renderOrder() {
   ['cname', 'cphone', 'caddr', 'cnotes', 'postal'].forEach(function (id) { var el = document.getElementById(id); if (el) f[id] = el.value; });
   var d = state.data, v = d.vendor, m = d.menu;
   var h = '';
-  var heroSrc = (m && m.image_b64) ? m.image_b64 : '/flyer.jpg';
-  h += '<div class="hero"><img src="' + heroSrc + '" alt="Ambula Friday Curry Packs flyer"></div>';
+  h += '<button class="btn small ghost" onclick="backToDirectory()">← All vendors</button>';
+  h += '<div class="card"><div class="vhead">';
+  if (v.logo_b64) h += '<img class="vlogo" src="' + v.logo_b64 + '" alt="">';
+  else h += '<div class="vlogo vlogo-ph">' + esc(v.name.charAt(0)) + '</div>';
+  h += '<div><h2 style="margin:0">' + esc(v.name) + '</h2><div class="vsub">' + esc(v.tagline || '') + '</div>'
+    + (v.phone ? '<div class="vsub">Order by phone: <a href="tel:' + esc(v.phone.replace(/[^0-9+]/g, '')) + '">' + esc(v.phone) + '</a></div>' : '')
+    + '</div></div></div>';
+  // The default flyer is Ambula's; other vendors show their own menu
+  // photo or no hero at all.
+  var heroSrc = (m && m.image_b64) ? m.image_b64 : (v.slug === 'ambula' ? '/flyer.jpg' : null);
+  if (heroSrc) h += '<div class="hero"><img src="' + heroSrc + '" alt="' + esc(v.name) + ' menu flyer"></div>';
   if (!m) {
-    h += '<div class="card"><h2>No menu this week</h2><p class="muted">Ambula has not published this week\\'s menu yet. Check back soon.</p></div>';
+    h += '<div class="card"><h2>No menu this week</h2><p class="muted">' + esc(v.name) + ' has not published this week\\'s menu yet. Check back soon.</p></div>';
     document.getElementById('view-order').innerHTML = h;
     return;
   }
@@ -2010,12 +2418,12 @@ function renderOrder() {
     + '<div class="seg"><button type="button" class="' + (state.fulfilment === 'delivery' ? 'sel' : '') + '" onclick="setFulfilment(\\'delivery\\')">Delivery</button>'
     + '<button type="button" class="' + (state.fulfilment === 'pickup' ? 'sel' : '') + '" onclick="setFulfilment(\\'pickup\\')">Pickup</button></div>';
   if (state.fulfilment === 'pickup') {
-    h += '<p class="muted">Pick up your order from Ambula — ' + esc(v.delivery_center || 'Ross Park, Vancouver') + '. No delivery address needed.</p>';
+    h += '<p class="muted">Pick up your order from ' + esc(v.name) + (v.delivery_center ? ' — ' + esc(v.delivery_center) : '') + '. No delivery address needed.</p>';
   } else {
     h += '<label>Postal code<input type="text" id="postal" placeholder="e.g. V6B 1A1" maxlength="7" value="' + esc(f.postal || '') + '"></label>'
       + '<button class="btn ghost" onclick="checkZone()">Check delivery</button>'
       + '<div class="notice' + (state.zoneMsg ? ' show' : '') + '" id="zone-msg">' + esc(state.zoneMsg) + '</div>'
-      + '<p class="muted">Free delivery within 15 km of Ross Park, Vancouver. The vendor confirms delivery with your order.</p>';
+      + '<p class="muted">' + (v.delivery_area ? esc(v.delivery_area) + ' ' : '') + 'The vendor confirms delivery with your order.</p>';
   }
   h += '</div>';
   h += '<div class="card"><h2>5. Your details</h2>'
@@ -2077,7 +2485,8 @@ function checkZone() {
   if (!pc) { state.zoneMsg = 'Enter your postal code to check.'; note('zone-msg', state.zoneMsg); return; }
   if (/^V/i.test(pc)) {
     state.zone = 1;
-    state.zoneMsg = 'You are in the Lower Mainland — free delivery within 15 km of Ross Park. The vendor will confirm delivery with your order.';
+    var area = state.data && state.data.vendor ? state.data.vendor.delivery_area : '';
+    state.zoneMsg = 'You are in the Lower Mainland' + (area ? ' — ' + area : '') + '. The vendor will confirm delivery with your order.';
     note('zone-msg', state.zoneMsg);
   } else {
     state.zone = 0;
@@ -2102,7 +2511,7 @@ function submitOrder() {
   var btn = document.getElementById('place-btn');
   btn.disabled = true; btn.textContent = 'Placing order…';
   api('placeOrder', {
-    slug: 'ambula', menu_id: state.data.menu.id, pack_id: pack.id,
+    slug: state.vendorSlug, menu_id: state.data.menu.id, pack_id: pack.id,
     dish_ids: Object.keys(state.dishes).map(function (x) { return parseInt(x, 10); }),
     extra_ids: Object.keys(state.extras).map(function (x) { return parseInt(x, 10); }),
     customer_name: name, customer_phone: phone, address: addr, postal_code: postal, notes: notes,
@@ -2120,7 +2529,7 @@ function showConfirmation(j) {
     + '<p style="font-size:26px;font-weight:800;margin:6px 0">' + esc(o.order_number) + '</p>'
     + '<p><b>' + esc(o.pack_name) + '</b> — ' + money(o.total_cents) + '</p>'
     + '<p class="muted">' + o.dishes.map(function (d) { return esc(d.name); }).join(', ') + '</p>'
-    + '<p class="muted">For ' + esc(o.customer_name) + ' — ' + (o.fulfilment === 'pickup' ? 'Pickup from Ambula' : esc(o.address)) + '</p></div>';
+    + '<p class="muted">For ' + esc(o.customer_name) + ' — ' + (o.fulfilment === 'pickup' ? 'Pickup from ' + esc(state.data.vendor.name) : esc(o.address)) + '</p></div>';
   if (o.payment_method === 'cash') {
     h += '<div class="etransfer"><h2 style="margin:0 0 6px">Pay in cash</h2>'
       + '<p>Amount: <b>' + money(o.total_cents) + '</b></p>'
@@ -2139,36 +2548,81 @@ function showConfirmation(j) {
 }
 function loadVendor() {
   var el = document.getElementById('view-vendor');
-  api('listOrders', { slug: 'ambula' }).then(function (j) {
-    state.orders = j.orders;
-    renderVendor();
+  api('whoAmI', {}).then(function (j) {
+    if (!j.vendor) { renderVendorLogin(''); return; }
+    state.vendor = j.vendor;
+    return Promise.all([
+      api('listOrders', { slug: j.vendor.slug }),
+      api('getVendorPage', { slug: j.vendor.slug })
+    ]).then(function (res) {
+      state.orders = res[0].orders;
+      state.data = res[1];
+      renderVendor();
+    });
   }).catch(function (e) {
     if (e.status === 401) { renderVendorLogin(''); return; }
     el.innerHTML = '<div class="card"><h2>Could not load orders</h2><p class="muted">' + esc(e.message) + '</p></div>';
   });
 }
 function renderVendorLogin(msg) {
-  var d = state.data;
-  var emailOk = d && d.email_signin_available;
-  var h = '<div class="card"><h2>Vendor sign-in</h2>'
-    + '<p class="muted">Sign in to see orders and publish menus for Ambula.</p>'
+  var dir = state.directory;
+  if (!dir) {
+    // The vendor picker needs the vendor list — load it once.
+    api('getDirectory', {}).then(function (j) {
+      state.directory = j;
+      renderVendorLogin(msg);
+    }).catch(function (e) {
+      document.getElementById('view-vendor').innerHTML = '<div class="card"><h2>Vendor sign-in</h2><p class="muted">' + esc(e.message) + '</p></div>';
+    });
+    return;
+  }
+  var emailOk = dir.email_signin_available;
+  var h = '<div class="card"><h2>Vendor sign-in</h2>';
+  if (!state.loginVendor) {
+    h += '<p class="muted">Pick your business, then sign in with your PIN or an emailed link.</p>';
+    if (!dir.vendors.length) h += '<p class="muted">No vendors yet.</p>';
+    dir.vendors.forEach(function (v) {
+      h += '<div class="vcard" onclick="pickLoginVendor(\\'' + v.slug + '\\')">';
+      if (v.logo_b64) h += '<img class="vlogo" src="' + v.logo_b64 + '" alt="">';
+      else h += '<div class="vlogo vlogo-ph">' + esc(v.name.charAt(0)) + '</div>';
+      h += '<div class="vinfo"><div class="vname">' + esc(v.name) + '</div><div class="vsub">' + esc(v.tagline || '') + '</div></div></div>';
+    });
+    h += '</div>';
+    document.getElementById('view-vendor').innerHTML = h;
+    return;
+  }
+  var v = state.loginVendor;
+  h += '<p class="muted">Signing in as <b>' + esc(v.name) + '</b> — <a href="#" onclick="pickLoginVendor(null);return false">choose a different business</a></p>'
     + '<label>6-digit PIN<input type="password" id="vpin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="••••••"></label>'
     + '<div class="notice' + (msg ? ' show' : '') + '" id="vlogin-notice">' + esc(msg || '') + '</div>'
     + '<button class="btn" onclick="doVendorLogin()">Sign in with PIN</button>'
     + '<h3>Email sign-in</h3>'
-    + (emailOk
+    + (emailOk && v.has_email
       ? '<label>Your email<input type="text" id="vemail" inputmode="email" autocomplete="email" placeholder="you@example.com"></label>'
         + '<button class="btn ghost" onclick="doMagicLink()">Email me a sign-in link</button>'
         + '<p class="muted">The link works once and expires in 15 minutes.</p>'
-      : '<p class="muted">Email sign-in isn\\'t set up yet — use your PIN.</p>')
+      : '<p class="muted">Email sign-in isn\\'t set up for this vendor yet — use your PIN.</p>')
     + '</div>';
   document.getElementById('view-vendor').innerHTML = h;
+}
+function pickLoginVendor(slug) {
+  if (!slug) { state.loginVendor = null; renderVendorLogin(''); return; }
+  var found = null;
+  (state.directory ? state.directory.vendors : []).forEach(function (v) { if (v.slug === slug) found = v; });
+  if (!found) { renderVendorLogin(''); return; }
+  state.loginVendor = found;
+  renderVendorLogin('');
 }
 function doVendorLogin() {
   var pin = (document.getElementById('vpin').value || '').trim();
   if (!/^\\d{6}$/.test(pin)) { note('vlogin-notice', 'Enter your 6-digit PIN.'); return; }
-  api('loginWithPin', { slug: 'ambula', pin: pin }).then(function () { loadVendor(); })
-    .catch(function (e) { note('vlogin-notice', e.message); });
+  var slug = state.loginVendor ? state.loginVendor.slug : null;
+  if (!slug) { renderVendorLogin(''); return; }
+  api('loginWithPin', { slug: slug, pin: pin }).then(function (j) {
+    state.vendor = j.vendor;
+    state.loginVendor = null;
+    loadVendor();
+  }).catch(function (e) { note('vlogin-notice', e.message); });
 }
 function doMagicLink() {
   var email = (document.getElementById('vemail').value || '').trim();
@@ -2177,62 +2631,115 @@ function doMagicLink() {
     .catch(function (e) { note('vlogin-notice', e.message); });
 }
 function doVendorLogout() {
-  api('logout', {}).then(function () { renderVendorLogin('Signed out.'); })
-    .catch(function () { renderVendorLogin('Signed out.'); });
+  api('logout', {}).then(function () { vendorSignedOut(); })
+    .catch(function () { vendorSignedOut(); });
+}
+function vendorSignedOut() {
+  state.vendor = null;
+  state.loginVendor = null;
+  state.profile = null;
+  state.profileLogo = undefined;
+  state.profileNotice = '';
+  state.vendorSection = 'orders';
+  renderVendorLogin('Signed out.');
 }
 function doChangePin() {
   var pin = (document.getElementById('newpin').value || '').trim();
   if (!/^\\d{6}$/.test(pin)) { note('pin-notice', 'The PIN must be 6 digits.'); return; }
-  api('setVendorPin', { slug: 'ambula', pin: pin }).then(function () {
+  api('setVendorPin', { slug: state.vendor.slug, pin: pin }).then(function () {
     note('pin-notice', 'PIN updated.');
     document.getElementById('newpin').value = '';
   }).catch(function (e) { note('pin-notice', e.message); });
 }
+var PAY_LABELS = { awaiting_payment: 'Awaiting payment', paid: 'Paid', refunded: 'Refunded', cancelled: 'Cancelled' };
+var FUL_LABELS = { received: 'Received', preparing: 'Preparing', ready: 'Ready', delivered: 'Delivered', picked_up: 'Picked up', cancelled: 'Cancelled' };
+function payOf(o) { return o.payment_status || 'awaiting_payment'; }
+function fulOf(o) { return o.fulfilment_status || 'received'; }
+function payLabel(o) { return PAY_LABELS[payOf(o)] || payOf(o); }
+function fulLabel(o) { return FUL_LABELS[fulOf(o)] || fulOf(o); }
+// Filter buckets for the orders lists: workflow groups, not raw statuses.
+var ORDER_FILTERS = [
+  { id: 'all', label: 'All' },
+  { id: 'to_pay', label: 'To pay' },
+  { id: 'paid', label: 'Paid' },
+  { id: 'preparing', label: 'Preparing' },
+  { id: 'ready', label: 'Ready' },
+  { id: 'done', label: 'Done' },
+  { id: 'cancelled', label: 'Cancelled' }
+];
+function orderInFilter(o, f) {
+  if (f === 'all') return true;
+  if (f === 'to_pay') return payOf(o) === 'awaiting_payment';
+  if (f === 'paid') return payOf(o) === 'paid';
+  if (f === 'preparing') return fulOf(o) === 'received' || fulOf(o) === 'preparing';
+  if (f === 'ready') return fulOf(o) === 'ready';
+  if (f === 'done') return fulOf(o) === 'delivered' || fulOf(o) === 'picked_up';
+  if (f === 'cancelled') return payOf(o) === 'cancelled' || fulOf(o) === 'cancelled';
+  return true;
+}
+// Per-track controls for an order card: one row for payment, one for
+// fulfilment. Buttons stop propagation so tapping them doesn't open
+// the detail view.
+function orderTrackButtons(o) {
+  var h = '<div class="track"><span class="tlab">Payment</span><span class="status st-' + payOf(o) + '">' + payLabel(o) + '</span>';
+  if (payOf(o) === 'awaiting_payment') h += '<button class="btn abtn" onclick="event.stopPropagation();setPayment(' + o.id + ', \\'paid\\')">Mark paid</button>';
+  if (payOf(o) === 'paid') h += '<button class="btn abtn ghost" onclick="event.stopPropagation();setPayment(' + o.id + ', \\'refunded\\')">Refund</button>';
+  h += '</div>';
+  h += '<div class="track"><span class="tlab">Order</span><span class="status st-' + fulOf(o) + '">' + fulLabel(o) + '</span>';
+  if (fulOf(o) === 'received') h += '<button class="btn abtn" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'preparing\\')">Start preparing</button>';
+  if (fulOf(o) === 'preparing') h += '<button class="btn abtn" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'ready\\')">Mark ready</button>';
+  if (fulOf(o) === 'ready') h += '<button class="btn abtn" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'delivered\\')">Mark delivered</button><button class="btn abtn" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'picked_up\\')">Mark picked up</button>';
+  if (fulOf(o) === 'received' || fulOf(o) === 'preparing' || fulOf(o) === 'ready') h += '<button class="btn abtn ghost" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'cancelled\\')">Cancel order</button>';
+  h += '</div>';
+  return h;
+}
+// Readable order card, shared by the vendor and admin lists: clear
+// customer / order sections, a payment badge and a fulfilment badge,
+// and the per-track controls.
+function orderCardHtml(o, admin) {
+  var h = '<div class="order" onclick="' + (admin ? 'adminShowOrderDetail(' : 'showOrderDetail(') + o.id + ')">'
+    + '<div class="top"><span class="num">' + esc(o.order_number) + (o.is_example ? ' <span class="badge gold">EXAMPLE</span>' : '') + '</span>'
+    + '<span><span class="status st-' + payOf(o) + '">' + payLabel(o) + '</span> <span class="status st-' + fulOf(o) + '">' + fulLabel(o) + '</span></span></div>'
+    + (admin && o.vendor_name ? '<div class="muted">' + esc(o.vendor_name) + '</div>' : '')
+    + '<div class="osec"><div class="olab">Customer</div><b>' + esc(o.customer_name) + '</b> · <a href="tel:' + esc(o.customer_phone.replace(/[^0-9+]/g, '')) + '" onclick="event.stopPropagation()">' + esc(o.customer_phone) + '</a>'
+    + '<div>' + (o.fulfilment === 'pickup' ? 'Pickup — customer collects' : esc(o.address) + (o.postal_code ? ' · ' + esc(o.postal_code) : '')) + '</div>'
+    + (o.notes ? '<div class="muted">Note: ' + esc(o.notes) + '</div>' : '') + '</div>'
+    + '<div class="osec"><div class="olab">Order</div><div>' + esc(o.pack_name) + ' — ' + money(o.total_cents) + ' · ' + (o.payment_method === 'cash' ? 'Cash' : 'E-transfer') + ' · ' + (o.fulfilment === 'pickup' ? 'Pickup' : 'Delivery') + '</div>'
+    + '<div class="muted">' + o.dishes.map(function (x) { return esc(x.name); }).join(', ') + '</div></div>'
+    + orderTrackButtons(o)
+    + '<div class="muted">' + esc(o.created_at) + ' · WhatsApp: ' + esc(waLabel(o.whatsapp_status)) + '</div>'
+    + '<div class="muted" style="margin-top:6px">Tap for full details</div></div>';
+  return h;
+}
+function setVendorSection(s) { state.vendorSection = s; state.profileNotice = ''; renderVendor(); }
 function renderVendor() {
   var d = state.data;
   if (state.detailId && !state.adminDetail) { renderOrderDetail(); return; }
-  var h = '<div class="card"><h2>Vendor — Orders</h2>'
-    + '<p class="muted">Ambula · ' + (d && d.menu ? esc(d.menu.label) + ' ' + esc(d.menu.menu_date) : 'no menu') + '</p>'
+  var v = state.vendor;
+  var h = '<div class="card"><h2>' + esc(v ? v.name : 'Vendor') + '</h2>'
+    + '<p class="muted">' + (d && d.menu ? esc(d.menu.label) + ' ' + esc(d.menu.menu_date) : 'No menu published yet') + '</p>'
     + '<button class="btn ' + (d && d.vendor.ordering_paused ? '' : 'red') + '" onclick="togglePause()">' + (d && d.vendor.ordering_paused ? 'Resume ordering' : 'Pause ordering (sold out)') + '</button>'
     + '<button class="btn ghost" onclick="doVendorLogout()">Sign out</button>'
-    + '<details><summary><b>Change my PIN</b></summary>'
-    + '<label>New 6-digit PIN<input type="text" id="newpin" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="••••••"></label>'
-    + '<div class="notice" id="pin-notice"></div>'
-    + '<button class="btn" onclick="doChangePin()">Update PIN</button></details></div>';
-  var counts = {};
-  state.orders.forEach(function (o) { counts[o.status] = (counts[o.status] || 0) + 1; });
-  h += '<div class="card"><h2>Orders (' + state.orders.length + ')</h2>';
-  ['all', 'awaiting_payment', 'confirmed', 'ready', 'delivered', 'picked_up', 'cancelled'].forEach(function (f) {
-    var label = f === 'all' ? 'All' : f.replace(/_/g, ' ');
-    var n = f === 'all' ? state.orders.length : (counts[f] || 0);
-    h += '<span class="chip' + (state.filter === f ? ' sel' : '') + '" onclick="setFilter(\\'' + f + '\\')">' + label + ' (' + n + ')</span>';
-  });
-  var list = state.orders.filter(function (o) { return state.filter === 'all' || o.status === state.filter; });
-  if (!list.length) h += '<p class="muted">No orders here yet.</p>';
-  list.forEach(function (o) {
-    h += '<div class="order" onclick="showOrderDetail(' + o.id + ')"><div class="top"><span class="num">' + esc(o.order_number) + (o.is_example ? ' <span class="badge gold">EXAMPLE</span>' : '') + '</span>'
-      + '<span class="status st-' + o.status + '">' + o.status.replace(/_/g, ' ') + '</span></div>'
-      + '<div><b>' + esc(o.customer_name) + '</b> · ' + esc(o.customer_phone) + '</div>'
-      + '<div>' + esc(o.pack_name) + ' — ' + money(o.total_cents) + '</div>'
-      + '<div class="muted">' + (o.fulfilment === 'pickup' ? 'Pickup' : 'Delivery') + ' · ' + (o.payment_method === 'cash' ? 'Cash' : 'E-transfer') + '</div>'
-      + '<div class="muted">' + o.dishes.map(function (x) { return esc(x.name); }).join(', ') + '</div>'
-      + '<div class="muted">' + (o.fulfilment === 'pickup' ? 'Pickup from Ambula' : esc(o.address)) + (o.postal_code ? ' · ' + esc(o.postal_code) : '') + '</div>'
-      + (o.notes ? '<div class="muted">Note: ' + esc(o.notes) + '</div>' : '')
-      + '<div class="muted">' + esc(o.created_at) + '</div>'
-      + '<div class="muted">WhatsApp: ' + esc(waLabel(o.whatsapp_status)) + '</div>';
-    h += orderButtons(o);
-    h += '<div class="muted" style="margin-top:6px">Tap for full details</div>';
-    h += '</div>';
-  });
-  h += '</div>';
-  h += renderPublishForm();
+    + '<div class="seg">'
+    + '<button type="button" class="' + (state.vendorSection === 'orders' ? 'sel' : '') + '" onclick="setVendorSection(\\'orders\\')">Orders</button>'
+    + '<button type="button" class="' + (state.vendorSection === 'publish' ? 'sel' : '') + '" onclick="setVendorSection(\\'publish\\')">Publish menu</button>'
+    + '<button type="button" class="' + (state.vendorSection === 'profile' ? 'sel' : '') + '" onclick="setVendorSection(\\'profile\\')">Profile</button>'
+    + '</div></div>';
+  if (state.vendorSection === 'publish') h += renderPublishForm();
+  else if (state.vendorSection === 'profile') h += renderProfileForm();
+  else h += renderVendorOrders();
   document.getElementById('view-vendor').innerHTML = h;
 }
-function orderButtons(o) {
-  var h = '';
-  if (o.status === 'awaiting_payment') h += '<button class="btn small" onclick="event.stopPropagation();setStatus(' + o.id + ', \\'confirmed\\')">Confirm payment</button><button class="btn small ghost" onclick="event.stopPropagation();setStatus(' + o.id + ', \\'cancelled\\')">Cancel</button>';
-  if (o.status === 'confirmed') h += '<button class="btn small" onclick="event.stopPropagation();setStatus(' + o.id + ', \\'ready\\')">Mark ready</button><button class="btn small" onclick="event.stopPropagation();setStatus(' + o.id + ', \\'delivered\\')">Mark delivered</button><button class="btn small" onclick="event.stopPropagation();setStatus(' + o.id + ', \\'picked_up\\')">Mark picked up</button><button class="btn small ghost" onclick="event.stopPropagation();setStatus(' + o.id + ', \\'cancelled\\')">Cancel</button>';
-  if (o.status === 'ready') h += '<button class="btn small" onclick="event.stopPropagation();setStatus(' + o.id + ', \\'delivered\\')">Mark delivered</button><button class="btn small" onclick="event.stopPropagation();setStatus(' + o.id + ', \\'picked_up\\')">Mark picked up</button>';
+function renderVendorOrders() {
+  var h = '<div class="card"><h2>Orders (' + state.orders.length + ')</h2>';
+  ORDER_FILTERS.forEach(function (f) {
+    var n = f.id === 'all' ? state.orders.length : state.orders.filter(function (o) { return orderInFilter(o, f.id); }).length;
+    h += '<span class="chip' + (state.filter === f.id ? ' sel' : '') + '" onclick="setFilter(\\'' + f.id + '\\')">' + f.label + ' (' + n + ')</span>';
+  });
+  var list = state.orders.filter(function (o) { return orderInFilter(o, state.filter); });
+  if (!list.length) h += '<p class="muted">No orders here yet.</p>';
+  list.forEach(function (o) { h += orderCardHtml(o, false); });
+  h += '</div>';
   return h;
 }
 function showOrderDetail(id) { state.detailId = id; state.confirmDeleteId = null; renderVendor(); }
@@ -2253,20 +2760,20 @@ function renderOrderDetail() {
   list.forEach(function (x) { if (x.id === state.detailId) o = x; });
   if (!o) { state.detailId = null; if (state.adminDetail) { state.adminDetail = false; renderAdmin(); } else { renderVendor(); } return; }
   var v = state.data ? state.data.vendor : null;
-  var pickupPlace = o.vendor_name ? esc(o.vendor_name) : (v ? esc(v.delivery_center || 'Ross Park, Vancouver') : 'the vendor');
+  var pickupPlace = (v && v.delivery_center) ? esc(v.delivery_center) : (o.vendor_name ? esc(o.vendor_name) : 'the vendor');
   var h = '<div class="card"><button class="btn small ghost" onclick="closeDetail()">← Back to orders</button>'
     + '<h2 style="margin-top:12px">' + esc(o.order_number) + (o.is_example ? ' <span class="badge gold">EXAMPLE</span>' : '') + '</h2>'
     + (o.vendor_name ? '<p class="muted">' + esc(o.vendor_name) + '</p>' : '')
-    + '<p><span class="status st-' + o.status + '">' + o.status.replace(/_/g, ' ') + '</span></p>'
+    + '<p><span class="status st-' + payOf(o) + '">' + payLabel(o) + '</span> <span class="status st-' + fulOf(o) + '">' + fulLabel(o) + '</span></p>'
     + '<p class="detail-line"><b>Customer</b><br>' + esc(o.customer_name) + '<br><a href="tel:' + esc(o.customer_phone.replace(/[^0-9+]/g, '')) + '">' + esc(o.customer_phone) + '</a></p>'
     + '<p class="detail-line"><b>' + (o.fulfilment === 'pickup' ? 'Pickup' : 'Delivery') + '</b><br>' + (o.fulfilment === 'pickup' ? 'Customer collects from ' + pickupPlace : esc(o.address) + (o.postal_code ? '<br>' + esc(o.postal_code) : '')) + '</p>'
-    + '<p class="detail-line"><b>Payment</b><br>' + (o.payment_method === 'cash' ? 'Cash — pay on delivery/pickup' : 'E-transfer') + '</p>'
+    + '<p class="detail-line"><b>Payment</b><br>' + (o.payment_method === 'cash' ? 'Cash — pay on delivery/pickup' : 'E-transfer') + ' · ' + money(o.total_cents) + '</p>'
     + (o.notes ? '<p class="detail-line"><b>Notes</b><br>' + esc(o.notes) + '</p>' : '')
     + '<p class="detail-line"><b>Order</b><br>' + esc(o.pack_name) + ' — ' + money(o.total_cents) + '<br><span class="muted">' + o.dishes.map(function (x) { return esc(x.name) + ' (' + esc(x.category) + ')'; }).join(', ') + '</span></p>'
     + '<p class="detail-line"><b>Placed</b><br>' + esc(o.created_at) + '</p>'
     + '<p class="detail-line"><b>WhatsApp</b><br>' + esc(waLabel(o.whatsapp_status)) + (o.whatsapp_message_id ? ' · ' + esc(o.whatsapp_message_id) : '') + '</p>'
     + (o.is_example ? '<p class="muted">Example order — shows what a real order looks like. Delete it when you no longer need it.</p>' : '')
-    + orderButtons(o);
+    + orderTrackButtons(o);
   if (o.is_example && !state.adminDetail) h += '<button class="btn small red" onclick="deleteExample(' + o.id + ')">' + (state.confirmDeleteId === o.id ? 'Tap again to delete this example' : 'Delete example order') + '</button>';
   h += '</div>';
   document.getElementById(state.adminDetail ? 'view-admin' : 'view-vendor').innerHTML = h;
@@ -2368,17 +2875,113 @@ function afterOrderChange() {
   // detail view if one is open.
   if (state.adminDetail) { loadAdminOrders(); } else { loadVendor(); }
 }
-function setStatus(id, status) {
-  api('updateOrderStatus', { order_id: id, status: status }).then(function () { afterOrderChange(); })
+function setPayment(id, status) {
+  api('updateOrderStatus', { order_id: id, payment_status: status }).then(function () { afterOrderChange(); })
+    .catch(function (e) { alert(e.message); });
+}
+function setFulfilment(id, status) {
+  api('updateOrderStatus', { order_id: id, fulfilment_status: status }).then(function () { afterOrderChange(); })
     .catch(function (e) { alert(e.message); });
 }
 function togglePause() {
   var paused = !(state.data && state.data.vendor.ordering_paused);
-  api('setOrderingPaused', { slug: 'ambula', paused: paused }).then(function () {
-    state.data.vendor.ordering_paused = paused;
-    state.data.ordering_open = false;
-    load(); loadVendor();
+  api('setOrderingPaused', { slug: state.vendor.slug, paused: paused }).then(function () {
+    loadVendor();
   }).catch(function (e) { alert(e.message); });
+}
+// ---------- Vendor profile ----------
+function renderProfileForm() {
+  var p = state.profile;
+  if (!p) {
+    api('getMyVendor', { slug: state.vendor.slug }).then(function (j) {
+      state.profile = j.vendor;
+      renderVendor();
+    }).catch(function (e) {
+      document.getElementById('view-vendor').innerHTML = '<div class="card"><h2>Profile</h2><p class="muted">' + esc(e.message) + '</p></div>';
+    });
+    return '<div class="card"><h2>Profile</h2><p class="muted">Loading…</p></div>';
+  }
+  var logo = state.profileLogo !== undefined ? state.profileLogo : (p.logo_b64 || '');
+  var h = '<div class="card"><h2>Profile</h2><p class="muted">What customers see on your ordering page and in the vendor list.</p>'
+    + '<div class="notice' + (state.profileNotice ? ' show' : '') + '" id="prof-notice">' + esc(state.profileNotice || '') + '</div>';
+  if (logo) h += '<img class="vlogo vlogo-lg" src="' + logo + '" alt="Your logo">';
+  h += '<label>Logo (optional)<input type="file" accept="image/*" onchange="onLogoFile(this)"></label>'
+    + '<p class="muted">Shown on your ordering page and in the vendor list. The photo is shrunk on your phone before uploading.</p>';
+  if (logo) h += '<button type="button" class="btn small ghost" onclick="removeLogo()">Remove logo</button>';
+  h += '<label>Business name<input type="text" value="' + esc(p.name) + '" oninput="profSet(\\'name\\', this.value)"></label>'
+    + '<label>Tagline<input type="text" value="' + esc(p.tagline || '') + '" oninput="profSet(\\'tagline\\', this.value)"></label>'
+    + '<label>Phone<input type="tel" value="' + esc(p.phone || '') + '" oninput="profSet(\\'phone\\', this.value)"></label>'
+    + '<label>Email (for magic-link sign-in)<input type="text" inputmode="email" value="' + esc(p.email || '') + '" oninput="profSet(\\'email\\', this.value)"></label>'
+    + '<label>E-transfer email<input type="text" inputmode="email" value="' + esc(p.etransfer_email || '') + '" oninput="profSet(\\'etransfer_email\\', this.value)"></label>'
+    + '<label>Delivery area / notes<input type="text" value="' + esc(p.delivery_area || '') + '" oninput="profSet(\\'delivery_area\\', this.value)"></label>'
+    + '<label>Pickup / delivery centre<input type="text" value="' + esc(p.delivery_center || '') + '" oninput="profSet(\\'delivery_center\\', this.value)"></label>'
+    + '<label>Delivery radius (km)<input type="number" min="0" value="' + (p.delivery_radius_km == null ? '' : esc(p.delivery_radius_km)) + '" oninput="profSet(\\'delivery_radius_km\\', this.value)"></label>'
+    + '<button class="btn" onclick="saveProfile()">Save profile</button>'
+    + '</div>';
+  var url = 'https://food.prishanfernando.com/?vendor=' + p.slug;
+  h += '<div class="card"><h2>Share your ordering link</h2><p class="muted">Customers open this link to order from you.</p>'
+    + '<div class="share-row"><input type="text" readonly value="' + esc(url) + '" id="share-url"><button class="btn small" onclick="copyShareLink()">Copy</button></div>'
+    + '<div class="notice" id="share-notice"></div></div>';
+  h += '<div class="card"><h2>Change my PIN</h2>'
+    + '<label>New 6-digit PIN<input type="password" id="newpin" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="••••••"></label>'
+    + '<div class="notice" id="pin-notice"></div>'
+    + '<button class="btn" onclick="doChangePin()">Update PIN</button></div>';
+  return h;
+}
+function profSet(field, v) { if (state.profile) state.profile[field] = v; }
+function saveProfile() {
+  var p = state.profile;
+  if (!p) return;
+  var args = {
+    slug: state.vendor.slug,
+    name: (p.name || '').trim(),
+    tagline: p.tagline || '',
+    phone: p.phone || '',
+    email: p.email || '',
+    etransfer_email: p.etransfer_email || '',
+    delivery_area: p.delivery_area || '',
+    delivery_center: p.delivery_center || ''
+  };
+  if (p.delivery_radius_km !== '' && p.delivery_radius_km != null) {
+    var r = parseInt(p.delivery_radius_km, 10);
+    if (!isNaN(r)) args.delivery_radius_km = r;
+  }
+  if (state.profileLogo !== undefined) args.logo_b64 = state.profileLogo;
+  api('updateVendorProfile', args).then(function (j) {
+    state.profile = j.vendor;
+    state.profileLogo = undefined;
+    state.profileNotice = 'Profile saved.';
+    loadVendor();
+  }).catch(function (e) { note('prof-notice', e.message); });
+}
+function onLogoFile(input) {
+  var f = input.files && input.files[0];
+  if (!f) return;
+  var reader = new FileReader();
+  reader.onload = function (e) {
+    var img = new Image();
+    img.onload = function () {
+      // Logos are small: max 400px wide, JPEG 0.75.
+      var w = img.width, h = img.height, max = 400;
+      if (w > max) { h = Math.round(h * max / w); w = max; }
+      var c = document.createElement('canvas');
+      c.width = w; c.height = h;
+      c.getContext('2d').drawImage(img, 0, 0, w, h);
+      state.profileLogo = c.toDataURL('image/jpeg', 0.75);
+      renderVendor();
+    };
+    img.onerror = function () { note('prof-notice', 'That file is not a readable image.'); };
+    img.src = e.target.result;
+  };
+  reader.readAsDataURL(f);
+}
+function removeLogo() { state.profileLogo = ''; renderVendor(); }
+function copyShareLink() {
+  var el = document.getElementById('share-url');
+  var done = function () { note('share-notice', 'Link copied.'); };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(el.value).then(done, function () { el.select(); document.execCommand('copy'); done(); });
+  } else { el.select(); document.execCommand('copy'); done(); }
 }
 function publishMenu() {
   ensurePub();
@@ -2409,10 +3012,10 @@ function publishMenu() {
   if (badPrice) { note('pub-notice', 'Check the price for ' + badPrice + ' — use a number like 12.50, or leave it blank for dishes included in a pack.'); return; }
   if (!p.label || !p.date || !p.deadline || !dishes.length || !packs.length) { note('pub-notice', 'Fill in the label, date, deadline, at least one dish and one pack.'); return; }
   var deadlineAt = p.deadline.length === 16 ? p.deadline + ':00-07:00' : p.deadline;
-  var args = { slug: 'ambula', label: p.label.trim(), menu_date: p.date, deadline_at: deadlineAt, dishes: dishes, packs: packs };
+  var args = { slug: state.vendor.slug, label: p.label.trim(), menu_date: p.date, deadline_at: deadlineAt, dishes: dishes, packs: packs };
   if (p.imageB64) args.image_b64 = p.imageB64;
   api('publishMenu', args)
-    .then(function () { state.pub = null; load(); loadVendor(); })
+    .then(function () { state.pub = null; loadVendor(); })
     .catch(function (e) { note('pub-notice', e.message); });
 }
 
@@ -2498,28 +3101,14 @@ function renderAdmin() {
   h += '<button class="btn ghost" onclick="adminToggleAdd()">' + (a.showAdd ? 'Cancel' : '+ Add a vendor') + '</button>';
   if (a.showAdd) h += adminAddFormHtml();
   h += '</div>';
-  var counts = {};
-  a.orders.forEach(function (o) { counts[o.status] = (counts[o.status] || 0) + 1; });
   h += '<div class="card"><h2>All orders (' + a.orders.length + ')</h2>';
-  ['all', 'awaiting_payment', 'confirmed', 'ready', 'delivered', 'picked_up', 'cancelled'].forEach(function (f) {
-    var label = f === 'all' ? 'All' : f.replace(/_/g, ' ');
-    var n = f === 'all' ? a.orders.length : (counts[f] || 0);
-    h += '<span class="chip' + (a.filter === f ? ' sel' : '') + '" onclick="adminSetFilter(\\'' + f + '\\')">' + label + ' (' + n + ')</span>';
+  ORDER_FILTERS.forEach(function (f) {
+    var n = f.id === 'all' ? a.orders.length : a.orders.filter(function (o) { return orderInFilter(o, f.id); }).length;
+    h += '<span class="chip' + (a.filter === f.id ? ' sel' : '') + '" onclick="adminSetFilter(\\'' + f.id + '\\')">' + f.label + ' (' + n + ')</span>';
   });
-  var list = a.orders.filter(function (o) { return a.filter === 'all' || o.status === a.filter; });
+  var list = a.orders.filter(function (o) { return orderInFilter(o, a.filter); });
   if (!list.length) h += '<p class="muted">No orders here yet.</p>';
-  list.forEach(function (o) {
-    h += '<div class="order" onclick="adminShowOrderDetail(' + o.id + ')"><div class="top"><span class="num">' + esc(o.order_number) + (o.is_example ? ' <span class="badge gold">EXAMPLE</span>' : '') + '</span>'
-      + '<span class="status st-' + o.status + '">' + o.status.replace(/_/g, ' ') + '</span></div>'
-      + '<div><b>' + esc(o.vendor_name || '') + '</b> · ' + esc(o.customer_name) + '</div>'
-      + '<div>' + esc(o.pack_name) + ' — ' + money(o.total_cents) + '</div>'
-      + '<div class="muted">' + (o.fulfilment === 'pickup' ? 'Pickup' : 'Delivery') + ' · ' + (o.payment_method === 'cash' ? 'Cash' : 'E-transfer') + '</div>'
-      + '<div class="muted">' + o.dishes.map(function (x) { return esc(x.name); }).join(', ') + '</div>'
-      + '<div class="muted">' + esc(o.created_at) + '</div>'
-      + orderButtons(o)
-      + '<div class="muted" style="margin-top:6px">Tap for full details</div>'
-      + '</div>';
-  });
+  list.forEach(function (o) { h += orderCardHtml(o, true); });
   h += '</div>';
   h += '<div class="card"><h2>Recent admin activity</h2><div class="audit">';
   if (!a.audit.length) h += '<p class="muted">No admin actions yet.</p>';
@@ -2637,6 +3226,14 @@ export default {
     const db = env.DB;
 
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+      return new Response(pageHtml(), {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+
+    // Admin is reachable ONLY at /admin (no Admin tab, no footer link).
+    // The client JS routes straight to the admin login on this path.
+    if (request.method === "GET" && (url.pathname === "/admin" || url.pathname === "/admin/")) {
       return new Response(pageHtml(), {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
       });

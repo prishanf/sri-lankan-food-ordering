@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS vendors (
   delivery_area TEXT NOT NULL DEFAULT '',
   delivery_radius_km INTEGER,
   delivery_center TEXT,
+  logo_b64 TEXT,
   ordering_paused INTEGER NOT NULL DEFAULT 0,
   pin_hash TEXT,
   email TEXT,
@@ -111,6 +112,10 @@ CREATE TABLE IF NOT EXISTS orders (
   delivery_in_zone INTEGER NOT NULL DEFAULT 1,
   total_cents INTEGER NOT NULL,
   status TEXT NOT NULL DEFAULT 'awaiting_payment',
+  -- Two independent tracks (2026-12-10). `status` is kept for backward
+  -- compatibility and is derived from these two columns.
+  payment_status TEXT NOT NULL DEFAULT 'awaiting_payment' CHECK (payment_status IN ('awaiting_payment','paid','refunded','cancelled')),
+  fulfilment_status TEXT NOT NULL DEFAULT 'received' CHECK (fulfilment_status IN ('received','preparing','ready','delivered','picked_up','cancelled')),
   is_example INTEGER NOT NULL DEFAULT 0,
   fulfilment TEXT NOT NULL DEFAULT 'delivery',
   payment_method TEXT NOT NULL DEFAULT 'etransfer',

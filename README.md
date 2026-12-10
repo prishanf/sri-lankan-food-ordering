@@ -25,30 +25,47 @@ Live: **https://food.prishanfernando.com/** (Cloudflare Worker + D1)
 
 ## What the app does
 
-**Customer page** (mobile-first):
+**Home page — vendors directory** (mobile-first):
 
-- Vendor header + this week's special, with the vendor's own menu flyer
-  as the hero image.
+- Every active vendor in one place: logo, name, tagline, and their
+  current deal (menu label, packs with prices, order deadline).
+  Tapping a vendor opens their ordering page.
+
+**Vendor ordering page** (`?vendor=<slug>`, e.g.
+`food.prishanfernando.com/?vendor=ambula`):
+
+- Vendor header (logo, name, tagline, phone) + this week's special,
+  with the vendor's own menu flyer as the hero image.
 - Pack builder: pick the 5-curries pack ($65) or all-7 pack ($90). On the
   5-pack the page lets the customer choose exactly 5 dishes and refuses
   a 6th; on the 7-pack all 7 are included.
 - Extras (e.g. Chicken Fried Rice) — price on request.
 - Live deadline countdown; after the deadline the page closes ordering.
 - Delivery check: enter a postal code, get an in/out-of-zone answer.
-- Checkout: name, phone, address, notes. Confirmation shows the order
-  number and the vendor's e-transfer email with the amount.
+- Checkout: delivery or pickup, e-transfer or cash, name, phone,
+  address (delivery only), notes. Confirmation shows the order number
+  and the vendor's e-transfer email with the amount.
 
 **Vendor view** (same app, Vendor tab — phone-simple):
 
-- Orders list with customer name, pack, dishes picked, address, phone.
-- Tap through `awaiting_payment → confirmed → ready → delivered`
-  (confirm payment when the e-transfer lands).
-- Pause ordering with one tap when sold out; publish next week's menu
-  (label, date, deadline, dishes, packs) from a form.
+- Sign in by picking your business, then PIN or an emailed link.
+- **Orders** — readable cards with customer / order sections, a
+  payment badge and a fulfilment badge, and per-track controls:
+  payment `awaiting_payment → paid` (or refunded/cancelled) and
+  fulfilment `received → preparing → ready → delivered` or
+  `picked up`. Workflow filter chips (To pay / Paid / Preparing /
+  Ready / Done / Cancelled).
+- **Publish menu** — publish next week's menu (label, date, deadline,
+  dishes, packs, flyer photo) from a form.
+- **Profile** — edit name, tagline, phone, email, e-transfer email,
+  delivery area/notes and centre, upload a logo, copy the shareable
+  ordering link, change the PIN. Pause ordering with one tap when
+  sold out.
 
 **Multi-vendor:** a second vendor (e.g. Grandma Menu) is just another
-row in `vendors` with its own menus, dishes and packs — the code is
-structured for it; the UI currently serves the Ambula page.
+row in `vendors` with its own menus, dishes and packs — it appears in
+the directory on the home page and gets its own ordering page at
+`?vendor=<slug>`.
 
 ## MCP — let AI agents read and write orders
 
@@ -61,9 +78,13 @@ ordering data with permission.
 - Auth: `Authorization: Bearer <token>` on every request — no token (or a
   wrong one) gets HTTP 401. The token is a Cloudflare Worker secret
   (`MCP_TOKEN`); it is not in this repo and is never printed here.
-- Tools (8): `list_vendors`, `get_menu`, `place_order`, `list_orders`,
-  `update_order_status`, `publish_menu`, `pause_ordering`, `get_guide` —
-  each one mirrors the app's own action, with the same validation.
+- Tools (15): `list_vendors`, `get_menu`, `place_order`, `list_orders`,
+  `update_order_status` (payment and fulfilment tracks, legacy single
+  status still works), `delete_order`, `publish_menu`,
+  `pause_ordering`, `set_vendor_pin`, `add_vendor`, `update_vendor`,
+  `deactivate_vendor`, `list_all_orders`, `list_audit_log`,
+  `get_guide` — each one mirrors the app's own action, with the same
+  validation.
 - Resource: `food-ordering://guide` — the ordering guide as Markdown
   (also available through the `get_guide` tool).
 
@@ -113,8 +134,9 @@ how to add a vendor or publish a new week's menu.
 
 ## Known limitations (prototype)
 
-- **No vendor login yet.** The Vendor tab is open to anyone with the
-  link — acceptable for the prototype, to be hardened before real use.
+- **Admin is URL-only.** There is no Admin tab or footer link — admin
+  lives at `food.prishanfernando.com/admin`, gated by the `ADMIN_PIN`
+  Worker secret.
 - **E-transfer email is a placeholder.** The seed uses
   `vendor-etransfer@example.com` — the vendor's real address is not on
   the flyer. Replace it before taking real orders; the app shows a

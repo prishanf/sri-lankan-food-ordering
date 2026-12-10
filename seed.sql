@@ -49,12 +49,14 @@ VALUES
 INSERT OR IGNORE INTO orders
   (order_number, vendor_id, menu_id, pack_id, customer_name, customer_phone,
    address, postal_code, notes, delivery_in_zone, total_cents, status,
+   payment_status, fulfilment_status,
    is_example, fulfilment, payment_method, whatsapp_status)
 VALUES
   ('AMB-EX-1000', 1, 1, 1, 'Example Customer', '604-555-0100',
    '1 Sample Street, Vancouver', 'V6B 1A1',
    'Example order — shows how a real order looks. Delete it from the Vendor tab when you no longer need it.',
-   1, 6500, 'awaiting_payment', 1, 'delivery', 'etransfer', 'not_configured');
+   1, 6500, 'awaiting_payment', 'awaiting_payment', 'received',
+   1, 'delivery', 'etransfer', 'not_configured');
 
 INSERT INTO order_dishes (order_id, dish_id, dish_name, category)
 SELECT o.id, d.id, d.name, 'curry'

@@ -4,12 +4,14 @@
 //
 // Flow: initialize -> tools/list (15) -> resources/list + read guide ->
 // get_menu -> place_order round trip on a future test menu -> list_orders
-// -> update_order_status through to picked_up -> pickup + cash via MCP ->
-// admin tools: add_vendor, update_vendor, set_vendor_pin, list_all_orders,
-// deactivate_vendor, list_audit_log (audit entry, actor mcp, no secrets)
-// -> delete test orders via MCP delete_order -> delete test menu via the
-// vendor web actions (signed in with VENDOR_PIN) -> 401 with no token and
-// with a wrong token. Live data ends clean apart from the example order.
+// -> two-track update_order_status (payment paid, fulfilment preparing ->
+// ready -> picked_up) + legacy single-status path on a pickup order ->
+// pickup + cash via MCP -> admin tools: add_vendor, update_vendor
+// (incl. logo_b64), set_vendor_pin, list_all_orders, deactivate_vendor,
+// list_audit_log (audit entry, actor mcp, no secrets) -> delete test
+// orders via MCP delete_order -> delete test menu via the vendor web
+// actions (signed in with VENDOR_PIN) -> 401 with no token and with a
+// wrong token. Live data ends clean apart from the example order.
 //
 // Usage: MCP_TOKEN=<token> VENDOR_PIN=<ambula pin> node verify-mcp.mjs
 const BASE = "https://food.prishanfernando.com/mcp";
@@ -98,14 +100,29 @@ const placed = toolText(await call("place_order", {
 }));
 const order = placed.order;
 assert(order.status === "awaiting_payment" && order.total_cents === 6500, "order shape");
+assert(order.payment_status === "awaiting_payment" && order.fulfilment_status === "received", "two-track shape");
 console.log("place_order ok:", order.order_number);
 
-const listed = toolText(await call("list_orders", { vendor_slug: "ambula", status: "awaiting_payment" }));
+const listed = toolText(await call("list_orders", { vendor_slug: "ambula", payment_status: "awaiting_payment" }));
 assert(listed.orders.some((o) => o.order_number === order.order_number), "order not listed");
-for (const next of ["confirmed", "ready", "picked_up"]) {
-  const up = toolText(await call("update_order_status", { order_id: order.id, status: next }));
-  assert(up.order.status === next, "status " + next);
-  console.log("status ->", next);
+// Two independent tracks: pay, then work the order.
+const upPay = toolText(await call("update_order_status", { order_id: order.id, payment_status: "paid" }));
+assert(upPay.order.payment_status === "paid" && upPay.order.fulfilment_status === "received", "payment paid");
+assert(upPay.order.status === "confirmed", "legacy status confirmed");
+console.log("payment_status -> paid");
+for (const next of ["preparing", "ready", "picked_up"]) {
+  const up = toolText(await call("update_order_status", { order_id: order.id, fulfilment_status: next }));
+  assert(up.order.fulfilment_status === next, "fulfilment " + next);
+  assert(up.order.payment_status === "paid", "payment untouched by fulfilment move");
+  console.log("fulfilment_status ->", next);
+}
+// An invalid track move is refused.
+try {
+  toolText(await call("update_order_status", { order_id: order.id, payment_status: "awaiting_payment" }));
+  throw new Error("paid -> awaiting_payment should have failed");
+} catch (e) {
+  assert(String(e.message).includes("Cannot move payment from paid to awaiting_payment"), "invalid move error: " + e.message);
+  console.log("invalid move refused: paid -> awaiting_payment");
 }
 
 // Pickup + cash via MCP: no address needed, fields recorded on the order.
@@ -117,13 +134,15 @@ const placed2 = toolText(await call("place_order", {
 const order2 = placed2.order;
 assert(order2.fulfilment === "pickup" && order2.payment_method === "cash", "pickup/cash fields");
 assert(order2.address === "", "pickup order should have no address");
+assert(order2.payment_status === "awaiting_payment" && order2.fulfilment_status === "received", "two-track shape");
 console.log("place_order pickup + cash ok:", order2.order_number);
-// Pickup ends straight from confirmed (no separate "ready" step needed).
+// Pickup ends straight from confirmed via the LEGACY single status
+// (old clients): confirmed = paid + received, then picked_up.
 const up2a = toolText(await call("update_order_status", { order_id: order2.id, status: "confirmed" }));
-assert(up2a.order.status === "confirmed", "status confirmed");
+assert(up2a.order.status === "confirmed" && up2a.order.payment_status === "paid" && up2a.order.fulfilment_status === "received", "legacy confirmed");
 const up2 = toolText(await call("update_order_status", { order_id: order2.id, status: "picked_up" }));
-assert(up2.order.status === "picked_up", "status picked_up");
-console.log("pickup order status -> confirmed -> picked_up");
+assert(up2.order.status === "picked_up" && up2.order.payment_status === "paid" && up2.order.fulfilment_status === "picked_up", "legacy picked_up");
+console.log("pickup order legacy status -> confirmed -> picked_up");
 
 // Admin tools via MCP: add a test vendor, set its PIN, edit it, check the
 // audit log (actor mcp, no secrets in details), list all orders, deactivate.
@@ -137,8 +156,16 @@ const pinSet = toolText(await call("set_vendor_pin", { vendor_slug: "mcp-test-ve
 assert(pinSet.pin_set === true, "set_vendor_pin shape");
 const updated = toolText(await call("update_vendor", { vendor_slug: "mcp-test-vendor", phone: "604-555-0197" }));
 assert(updated.vendor.phone === "604-555-0197", "update_vendor shape");
+// Logo via update_vendor (data:image/... URL, shown on the vendor page
+// and in the directory); then clear it again.
+const logo1x1 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q==";
+const logoSet = toolText(await call("update_vendor", { vendor_slug: "mcp-test-vendor", logo_b64: logo1x1 }));
+assert(logoSet.vendor.logo_b64 === logo1x1, "update_vendor logo_b64 shape");
+const logoCleared = toolText(await call("update_vendor", { vendor_slug: "mcp-test-vendor", logo_b64: "" }));
+assert(!logoCleared.vendor.logo_b64, "logo should clear");
+console.log("update_vendor logo_b64 round trip ok");
 const allOrders = toolText(await call("list_all_orders", {}));
-assert(allOrders.orders.some((o) => o.order_number === "AMB-EX-1000" && o.vendor_name === "Ambula"), "list_all_orders should show the example order with vendor name");
+assert(allOrders.orders.some((o) => o.order_number === "AMB-EX-1000" && o.vendor_name === "Ambula" && o.payment_status === "awaiting_payment" && o.fulfilment_status === "received"), "list_all_orders should show the example order with vendor name and two-track statuses");
 console.log("list_all_orders ok:", allOrders.orders.length, "orders across vendors");
 const audit = toolText(await call("list_audit_log", { limit: 10 }));
 const addedEntry = audit.entries.find((e) => e.action === "vendor_added" && e.details && e.details.slug === "mcp-test-vendor");

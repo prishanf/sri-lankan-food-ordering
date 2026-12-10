@@ -9,7 +9,11 @@ Zone: `prishanfernando.com`
 Single-file Cloudflare Worker (`worker.src.js` → built `worker.js`),
 no npm dependencies, no framework. It serves:
 
-- `GET /` — the mobile-first SPA (inline HTML/CSS/JS, no build step)
+- `GET /` — the mobile-first SPA (inline HTML/CSS/JS, no build step):
+  the home page is the **vendors directory** (logo, tagline, current
+  deal per vendor); `?vendor=<slug>` opens one vendor's ordering page
+  with their branding; `/admin` opens the admin login (the only way
+  in — there is no Admin tab and no footer link)
 - `GET /flyer.jpg` — the vendor's menu flyer (base64-embedded at build)
 - `POST /actions` — `{ action, args }` JSON API backed by D1
 - `POST /mcp` — Streamable HTTP MCP server (protocol 2025-03-26),
@@ -28,13 +32,21 @@ data URL, shown as the hero on the customer page);
 `cash`); `vendors.pin_hash` (salted SHA-256 of the vendor's 6-digit
 PIN — the PIN itself is never stored), `vendors.email` (magic-link
 sign-in), `vendors.active` (deactivated vendors keep their orders
-but cannot sign in or take orders). Order statuses:
-`awaiting_payment → confirmed → ready → delivered` or `picked_up`
-(terminal, from `confirmed` or `ready`), plus `cancelled`.
+but cannot sign in or take orders), `vendors.logo_b64` (the vendor's
+logo, shown on their ordering page and in the directory). Order
+statuses are two independent tracks: `payment_status`
+(`awaiting_payment → paid`, plus `cancelled`/`refunded`) and
+`fulfilment_status` (`received → preparing → ready → delivered` or
+`picked_up`, plus `cancelled`). The old single `orders.status`
+column is kept for backward compatibility and derived from the two
+tracks (`paid` → `confirmed`, `ready`/`delivered`/`picked_up` from
+fulfilment, `cancelled` if either track is cancelled). Migrations:
+`migrate-order-status-v2.sql` (the two tracks + backfill),
+`migrate-vendor-v3.sql` (`vendors.logo_b64`).
 
 Every screen is mobile-first (vendors and Prishan work from their
 phones): large tap targets, stacked layout, no horizontal scrolling.
-Verify renders at a 390px viewport (`/tmp/render-check/render-390.js`
+Verify renders at a 390px viewport (`render-390.js` in this directory
 runs jsdom against the live site), not just desktop width.
 
 ## Deploy (from this directory)
@@ -94,19 +106,32 @@ Delete a secret with `python3 deploy.py --delete-secret <NAME>`
 
 ## Vendor sign-in (PIN + magic link)
 
-The Vendor tab is behind a sign-in. A vendor signs in with a 6-digit
-PIN (stored only as a salted SHA-256 hash in `vendors.pin_hash`) or
-by email: they enter their email, get a one-time sign-in link
-(single use, 15 minutes, hash in `vendor_magic_links`), and the link
-opens the Vendor tab signed in. Sessions live in D1
-(`vendor_sessions`: token hash, vendor_id, expiry) and ride in an
-HttpOnly Secure SameSite=Lax cookie for 30 days.
+The Vendor tab is behind a sign-in. A vendor picks their business
+from the list, then signs in with a 6-digit PIN (stored only as a
+salted SHA-256 hash in `vendors.pin_hash`) or by email: they enter
+their email, get a one-time sign-in link (single use, 15 minutes,
+hash in `vendor_magic_links`), and the link opens the Vendor tab
+signed in. Sessions live in D1 (`vendor_sessions`: token hash,
+vendor_id, expiry) and ride in an HttpOnly Secure SameSite=Lax
+cookie for 30 days. The Vendor tab calls `whoAmI` first, so a
+returning vendor with a valid session goes straight to their
+dashboard instead of the login picker.
 
 All vendor web actions (`publishMenu`, `activateMenu`,
 `pauseOrdering`, `listOrders`, `updateOrderStatus`, `deleteOrder`,
-`deleteMenu`, `setVendorPin`) require a valid vendor session cookie
-(or the MCP bearer for MCP tools) and return 401 without one.
-Customer actions (`getVendorPage`, `placeOrder`) stay public.
+`deleteMenu`, `setVendorPin`, `updateVendorProfile`, `getMyVendor`)
+require a valid vendor session cookie (or the MCP bearer for MCP
+tools) and return 401 without one. Customer actions (`getDirectory`,
+`getVendorPage`, `placeOrder`) stay public.
+
+The signed-in vendor dashboard has three sections (segmented
+control): **Orders** (readable cards with customer / order sections,
+a payment badge and a fulfilment badge, per-track controls, workflow
+filter chips), **Publish menu**, and **Profile** (edit name, tagline,
+phone, email, e-transfer email, delivery area/notes and centre, logo
+upload, "Share your ordering link" row with a copy button, Change my
+PIN). Each vendor's ordering page is shareable at
+`https://food.prishanfernando.com/?vendor=<slug>`.
 
 - Set/rotate a vendor's PIN: MCP `set_vendor_pin` (bearer-protected),
   the admin page, or the Vendor tab's "Change my PIN". A PIN is never
@@ -121,14 +146,16 @@ Customer actions (`getVendorPage`, `placeOrder`) stay public.
 
 ## Super-admin (Prishan only)
 
-A discreet "Admin" link in the footer opens the admin page, gated by
-its own PIN read from the Worker secret `ADMIN_PIN` — set it in the
-Cloudflare dashboard. **Do not invent a PIN, store one in code, or
-put one in this file.** If `ADMIN_PIN` is unset, the admin page shows
-"admin access isn't set up yet" and nothing else. Admin sessions are
-separate from vendor sessions (`admin_sessions` table, 30-day
-HttpOnly Secure cookie); all admin web actions return 401 without a
-valid admin session.
+Admin is reachable **only at `https://food.prishanfernando.com/admin`**
+— there is no Admin tab and no footer link. The Worker serves the app
+HTML for `/admin` and the client routes straight to the admin login.
+Admin is gated by its own PIN read from the Worker secret `ADMIN_PIN`
+— set it in the Cloudflare dashboard. **Do not invent a PIN, store one
+in code, or put one in this file.** If `ADMIN_PIN` is unset, the admin
+page shows "admin access isn't set up yet" and nothing else. Admin
+sessions are separate from vendor sessions (`admin_sessions` table,
+30-day HttpOnly Secure cookie); all admin web actions return 401
+without a valid admin session.
 
 Admin capabilities (all mobile-friendly): list all vendors; add a
 vendor (name, slug, phone, email, delivery area/zone, e-transfer
@@ -136,16 +163,20 @@ email, tagline — slug must be unique); edit a vendor; set/reset a
 vendor's PIN; pause/resume a vendor's ordering; deactivate a vendor
 (not hard-delete — past orders are kept); see orders across ALL
 vendors with vendor name on each order and the same detail view +
-Delivered / Picked up actions; read the audit log.
+payment/fulfilment actions; read the audit log.
 
 The same operations are MCP tools (all bearer-token protected with
 the existing `MCP_TOKEN`, 15 tools total): `list_vendors`
 (`include_inactive` to see deactivated vendors), `get_menu`,
 `place_order` (optional `fulfilment`, `payment_method`),
-`list_orders`, `update_order_status`, `delete_order`, `publish_menu`,
-`pause_ordering` (per-vendor), `set_vendor_pin`, `add_vendor`,
-`update_vendor`, `deactivate_vendor`, `list_all_orders`,
-`list_audit_log`, `get_guide`.
+`list_orders` (filter by `payment_status`, `fulfilment_status`, or
+the legacy `status`), `update_order_status` (takes
+`payment_status` and/or `fulfilment_status`; the legacy single
+`status` still works and maps to both tracks), `delete_order`,
+`publish_menu`, `pause_ordering` (per-vendor), `set_vendor_pin`,
+`add_vendor`, `update_vendor` (incl. `logo_b64`),
+`deactivate_vendor`, `list_all_orders`, `list_audit_log`,
+`get_guide`.
 
 ## Audit log
 
@@ -268,33 +299,49 @@ curl -s -o /dev/null -w '%{http_code}\n' https://food.prishanfernando.com/
 Then, with a browser User-Agent (the zone returns 1010 for
 bare-library UAs on POSTs):
 
-- `POST /actions` `getVendorPage {slug:"ambula"}` — menu, dishes,
-  packs, `ordering_open`.
+- `POST /actions` `getDirectory` — all vendors with their current
+  deal; `getVendorPage {slug:"ambula"}` — menu, dishes, packs,
+  `ordering_open`.
+- `GET /admin` serves the app; the client routes to the admin login
+  (no Admin tab, no footer link anywhere).
 - Vendor sign-in: `loginWithPin` with a wrong PIN returns 401;
-  the right PIN returns a session cookie and `listOrders` works.
-  Without a session, `listOrders` / `adminListVendors` return 401.
-- Place a test order, move it through `awaiting_payment → confirmed →
-  ready → delivered` (or `picked_up`) via `updateOrderStatus`, then
-  delete it with `deleteOrder` so live data starts clean.
+  the right PIN returns a session cookie, `whoAmI` returns the
+  vendor, and `listOrders` works. Without a session, `listOrders` /
+  `adminListVendors` return 401.
+- Place a test order, move it through the two tracks — payment
+  `awaiting_payment → paid`, fulfilment `received → preparing →
+  ready → delivered` (or `picked_up`) — via `updateOrderStatus`
+  (`payment_status` / `fulfilment_status` args; the legacy single
+  `status` arg still maps to both tracks), then delete it with
+  `deleteOrder` so live data starts clean.
 - `python3 verify-web.py` (needs `VENDOR_PIN` env — Ambula's PIN)
-  runs the full web flow: test menu with flyer image, exactly-5
-  enforcement, delivery-without-address refused, pickup + cash order,
-  picked_up flows, cleanup, and asserts live data is clean apart from
-  the example order.
+  runs the full web flow: directory + `/admin` checks, test menu
+  with flyer image, exactly-5 enforcement, delivery-without-address
+  refused, pickup + cash order, two-track status moves + legacy
+  single-status path + an invalid move refused, vendor profile edit
+  + logo round trip (reverted), cleanup, and asserts live data is
+  clean apart from the example order.
 - MCP: `initialize`, `tools/list` (15 tools), a `place_order` round
   trip, `resources/read` on `food-ordering://guide`, admin tools
-  (`add_vendor` / `update_vendor` / `set_vendor_pin` /
+  (`add_vendor` / `update_vendor` incl. `logo_b64` / `set_vendor_pin` /
   `deactivate_vendor` / `list_all_orders` / `list_audit_log` with an
   audit entry recorded as actor `mcp`), and 401 with no token and
   with a wrong token. `MCP_TOKEN=<token> VENDOR_PIN=<pin> node
   verify-mcp.mjs` runs it (needs the MCP token, which is never stored
   in files).
-- Render check: `node /tmp/render-check/render-390.js` loads the live
-  homepage in jsdom at a 390px viewport and asserts the customer page
-  (menu, packs, countdown, checkout), the signed-in vendor tab
-  (publish form, example order, Delivered / Picked up buttons), the
-  admin not-set-up card, and the signed-in admin dashboard + audit
-  view, plus a CSS audit (no fixed width wider than 390px).
+- Render check: `node render-390.js` (needs `VENDOR_PIN` env and
+  `jsdom` — `npm install jsdom` in a scratch dir) loads the live
+  homepage in jsdom at a 390px viewport and asserts the vendors
+  directory, the `?vendor=ambula` ordering page (vendor header,
+  packs, countdown, checkout), the generic vendor login picker with
+  the masked full-width PIN, the signed-in vendor dashboard
+  (Orders / Publish menu / Profile sections, readable order cards
+  with both badges and per-track buttons, order detail, profile +
+  share link, publish form), and the `/admin` login form with the
+  tabs hidden. Note: `document.body.textContent` also contains the
+  inline `<script>` source, so the script scopes text assertions to
+  the rendered view containers — a body-text check would pass before
+  anything renders.
 
 Note: the seeded Ambula menu is for Friday 11 Dec 2026 with an order
 deadline of Thursday 10 Dec, 6 PM PT. If you verify after that
@@ -309,10 +356,10 @@ Admin page → "Add a vendor", or the MCP `add_vendor` tool (name,
 slug, phone, email, delivery area, e-transfer email, tagline — the
 slug must be unique). Then set the vendor's PIN (`set_vendor_pin`)
 and publish their first menu with `publish_menu` (or the Vendor tab's
-publish form). The UI currently serves the Ambula page at `/`;
-per-vendor pages (`/v/<slug>`) are the next step when a second vendor
-onboards. Deactivate (don't hard-delete) a vendor to remove them —
-their past orders are kept.
+publish form). The vendor's ordering page is live immediately at
+`https://food.prishanfernando.com/?vendor=<slug>` and the vendor
+appears in the directory on the home page. Deactivate (don't
+hard-delete) a vendor to remove them — their past orders are kept.
 
 ## Example order
 
@@ -351,3 +398,10 @@ Two bugs from getting this wrong (both Dec 10):
   cannot catch this class of bug — after any edit touching a regex or
   escape in the page script, extract the served script (as `build.py`
   does) and check the regex semantics, not just the syntax.
+- Evening (same day): a backtick inside the `GUIDE` template literal
+  (`` `status` ``) terminated the literal and broke the whole worker
+  with `SyntaxError: Unexpected identifier 'status'` at deploy time.
+  The GUIDE is a template literal too — never put a backtick inside
+  it; use single quotes. `node --check worker.src.js` catches this
+  one, so run it (or `build.py`, which runs it via the worker build)
+  before deploying.
