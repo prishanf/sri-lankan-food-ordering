@@ -66,9 +66,32 @@ if r.returncode != 0:
     os.unlink(tmp)
     raise SystemExit("could not extract the served inline <script>")
 r = subprocess.run(["node", "--check", tmp], capture_output=True, text=True)
-os.unlink(check_file)
-os.unlink(tmp)
 if r.returncode != 0:
     print(r.stderr, file=sys.stderr)
+    os.unlink(check_file)
+    os.unlink(tmp)
     raise SystemExit("inline <script> in worker.js has a JS syntax error — fix worker.src.js")
 print("inline <script> syntax OK")
+
+# P0-1 guard: fail the build if any function name is declared twice in
+# the served script. A duplicate silently overrides the first (the
+# Dec 10 Delivery/Pickup bug: two `setFulfilment` definitions, the
+# vendor one replacing the customer one).
+import re as _re
+served_src = open(tmp).read()
+seen = {}
+dupes = []
+for _m in _re.finditer(r"function\s+([A-Za-z_$][\w$]*)\s*\(", served_src):
+    _name = _m.group(1)
+    if _name in seen:
+        dupes.append(_name)
+    seen[_name] = True
+os.unlink(check_file)
+os.unlink(tmp)
+if dupes:
+    raise SystemExit(
+        "duplicate function declaration(s) in served inline <script>: "
+        + ", ".join(sorted(set(dupes)))
+        + " — rename one (see P0-1)"
+    )
+print(f"no duplicate function declarations ({len(seen)} functions)")

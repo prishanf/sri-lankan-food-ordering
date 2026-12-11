@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Verify the live web app (run AFTER deploy).
 
-Uses urllib with a browser User-Agent: the zone returns Cloudflare 1010
-(403) for bare-library UAs on POST /actions.
+Uses curl (subprocess) with a browser User-Agent: the zone returns
+Cloudflare 1010 (403) for bare-library UAs on POST /actions, and urllib
+intermittently hit truncated chunked reads (RemoteDisconnected /
+IncompleteRead) against the Cloudflare edge while curl reliably returns
+the full page.
 
 Flow: homepage 200 (vendors directory) -> getDirectory -> getVendorPage
 -> /admin serves the admin login page -> place a test order on a FUTURE
@@ -14,60 +17,58 @@ Live data ends clean.
 
 Usage: python3 verify-web.py
 """
-import http.client
-import http.cookiejar
 import json
 import os
-import urllib.error
-import urllib.request
+import subprocess
+import tempfile
 
 BASE = "https://food.prishanfernando.com"
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36"}
 
 # Vendor actions need a session cookie now: sign in with the vendor PIN
-# (VENDOR_PIN env) and keep the cookie for the rest of the run.
-JAR = http.cookiejar.CookieJar()
-OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(JAR))
+# (VENDOR_PIN env) and keep the cookie for the rest of the run. curl
+# persists it in a jar file; start with a fresh jar each run.
+COOKIE_JAR = os.path.join(tempfile.gettempdir(), "food-verify-cookies.txt")
+try:
+    os.remove(COOKIE_JAR)
+except FileNotFoundError:
+    pass
+open(COOKIE_JAR, "a").close()
 
 
 def req(method, path, body=None):
-    # urllib intermittently hits RemoteDisconnected / truncated chunked
-    # reads against the Cloudflare edge (curl is unaffected); retry a
-    # few times and keep the longest partial body seen.
-    last_partial = b""
-    last_status = 0
+    # curl, not urllib: urllib intermittently got truncated chunked reads
+    # from the Cloudflare edge (first run: a 55,459-byte partial homepage
+    # with no <script>; second run: a body missing the directory shell),
+    # while curl reliably returns the full page (122,778 bytes). Returns
+    # (status, raw_bytes), same interface as the old urllib version.
+    data = json.dumps(body) if body is not None else None
     for _attempt in range(3):
-        r = urllib.request.Request(BASE + path, method=method,
-                                   data=json.dumps(body).encode() if body is not None else None,
-                                   headers={"Content-Type": "application/json", **UA})
-        try:
-            with OPENER.open(r) as resp:
-                last_status = resp.status
-                try:
-                    return last_status, resp.read()
-                except http.client.IncompleteRead as e:
-                    partial = e.partial
-                    cause = getattr(e, "__cause__", None)
-                    if cause is not None and getattr(cause, "partial", b""):
-                        partial = cause.partial
-                    if len(partial) > len(last_partial):
-                        last_partial = partial
-        except http.client.RemoteDisconnected:
+        cmd = ["curl", "-s", "-S", "--max-time", "60",
+               "-c", COOKIE_JAR, "-b", COOKIE_JAR,
+               "-H", "User-Agent: " + UA["User-Agent"],
+               "-w", "\n%{http_code}",
+               "-X", method]
+        if data is not None:
+            cmd += ["-H", "Content-Type: application/json", "--data", data]
+        cmd.append(BASE + path)
+        r = subprocess.run(cmd, capture_output=True)
+        if r.returncode != 0:
             continue
-    if last_partial:
-        return last_status, last_partial
-    raise RuntimeError(f"{method} {path} failed after 3 attempts (remote disconnected)")
+        try:
+            raw, code = r.stdout.rsplit(b"\n", 1)
+            return int(code), raw
+        except ValueError:
+            continue
+    raise RuntimeError(f"{method} {path} failed after 3 attempts (curl error)")
 
 
 def actions(action, args):
-    try:
-        status, raw = req("POST", "/actions", {"action": action, "args": args})
-    except urllib.error.HTTPError as e:
-        # The worker returns HTTP 400 for action errors; surface the body
-        # so callers can assert on the error text.
-        status, raw = e.code, e.read()
-    j = json.loads(raw)
+    status, raw = req("POST", "/actions", {"action": action, "args": args})
+    # The worker returns HTTP 400 for action errors; surface the body
+    # so callers can assert on the error text.
     assert status == 200, (action, status, raw[:300])
+    j = json.loads(raw)
     assert j.get("ok"), (action, j)
     return j
 
@@ -79,6 +80,35 @@ assert status == 200, status
 assert b"Sri Lankan Food Ordering" in raw and b'id="view-home"' in raw, "homepage missing directory shell"
 assert b"<h1>Ambula</h1>" not in raw, "homepage still hardcodes the Ambula header"
 print("homepage 200, vendors directory shell (generic header, no Ambula header),", len(raw), "bytes")
+
+# Served-script checks (P0-1 / P0-2 / P0-3): no duplicate function
+# declarations, the customer toggle is setDeliveryMode (not the old
+# setFulfilment that the vendor action used to override), the sticky
+# order bar markup is present, and the favicon is linked.
+import re as _re
+_html = raw.decode("utf-8", "replace")
+_m = _re.search(r"<script>([\s\S]*?)</script>", _html)
+assert _m, "no inline <script> in homepage"
+_served = _m.group(1)
+_seen, _dupes = set(), set()
+for _fn in _re.findall(r"function\s+([A-Za-z_$][\w$]*)\s*\(", _served):
+    if _fn in _seen:
+        _dupes.add(_fn)
+    _seen.add(_fn)
+assert not _dupes, f"duplicate function declarations in served script: {_dupes}"
+assert "function setDeliveryMode" in _served and "function setOrderFulfilment" in _served, "renamed toggle/actions missing"
+assert "function setFulfilment" not in _served, "old setFulfilment still declared"
+assert 'id="order-bar"' in _html and 'id="bar-place"' in _html, "sticky order bar missing"
+assert 'rel="icon"' in _html and 'href="/favicon.svg"' in _html, "favicon link missing"
+assert "theme-color" in _html, "theme-color meta missing"
+print(f"served script OK: {len(_seen)} functions, no duplicates, setDeliveryMode/setOrderFulfilment present, sticky bar + favicon present")
+
+status, raw = req("GET", "/favicon.svg")
+assert status == 200 and b"<svg" in raw, "favicon.svg not served"
+print("favicon.svg 200")
+status, raw = req("GET", "/manifest.webmanifest")
+assert status == 200, "manifest not served"
+print("manifest.webmanifest 200")
 
 status, raw = req("GET", "/admin")
 assert status == 200, status
@@ -96,8 +126,11 @@ assert len(directory["vendors"]) == 1 and directory["vendors"][0]["slug"] == "am
 dv = directory["vendors"][0]
 assert dv["menu"]["label"] == "Friday Special" and dv["menu"]["menu_date"] == "2026-12-11", dv
 assert [p["price_cents"] for p in dv["menu"]["packs"]] == [6500, 9000], dv
-assert dv["menu"]["ordering_open"] is True and directory["admin_setup"] is True, directory
-print("directory: Ambula, Friday Special Dec 11, packs $65/$90, ordering open, admin set up")
+# The real menu's deadline (Thu Dec 10, 6 PM) has passed, so ordering is
+# closed by design until the vendor publishes next week's menu; the test
+# menu published below re-opens ordering for the round trip.
+assert dv["menu"]["ordering_open"] is False and directory["admin_setup"] is True, directory
+print("directory: Ambula, Friday Special Dec 11, packs $65/$90, ordering closed (deadline passed), admin set up")
 
 page = actions("getVendorPage", {"slug": "ambula"})
 assert page["vendor"]["name"] == "Ambula", page["vendor"]
@@ -123,7 +156,7 @@ print("whoAmI returns the signed-in vendor")
 FLYER_1X1 = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUAQEAAAAAAAAAAAAAAAAAAAAA/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAwDAQACEQMRAD8AvwH/2Q=="
 menu = actions("publishMenu", {
     "slug": "ambula", "label": "TEST MENU — DELETE ME", "menu_date": "2026-12-18",
-    "deadline_at": "2026-12-17T18:00:00-07:00",
+    "deadline_at": "2026-12-17T18:00:00-08:00",  # December is PST (-08:00)
     "dishes": [
         {"name": "Mutton Curry", "detail": "Halal", "category": "curry", "is_halal": True},
         {"name": "Kingfish Curry", "detail": "Coconut milk & pepper", "category": "curry"},
@@ -172,23 +205,45 @@ except AssertionError as e:
     assert "address is required" in str(e), e
     print("delivery without address refused")
 
+# E-transfer is now set up (Ambula's e-transfer email is the user's Gmail,
+# prishanf@gmail.com, chosen Dec 10): an e-transfer order (the default
+# payment method) must be accepted, and the response must show the real
+# email, not the placeholder. The P0-8 refusal guard (refuse e-transfer
+# while the email ends in @example.com) was verified while the email was
+# still the placeholder; it cannot be re-triggered without reverting the
+# email, so this verifies the acceptance path instead. The order is
+# deleted right away — the cash orders below are the two-track subjects.
+etransfer = actions("placeOrder", {
+    "slug": "ambula", "menu_id": test_menu_id, "pack_id": pack5["id"],
+    "dish_ids": curry_ids[:5], "customer_name": "E-transfer Test", "customer_phone": "604-555-0103",
+    "address": "1 Test St, Vancouver", "postal_code": "V6B 1A1",
+})
+et = etransfer["order"]
+assert et["payment_method"] == "etransfer" and et["status"] == "awaiting_payment", et
+assert etransfer["etransfer_is_placeholder"] is False, etransfer
+assert etransfer["etransfer_email"] == "prishanf@gmail.com", etransfer
+print("e-transfer order accepted:", et["order_number"], "real email prishanf@gmail.com, not a placeholder")
+actions("deleteOrder", {"order_id": et["id"]})
+
 # Delivery check: V postal code in zone, non-V out of zone (order still places).
+# Cash, because e-transfer is blocked until the vendor saves a real email.
 order = actions("placeOrder", {
     "slug": "ambula", "menu_id": test_menu_id, "pack_id": pack5["id"],
     "dish_ids": curry_ids[:5], "customer_name": "Test Customer", "customer_phone": "604-555-0100",
     "address": "1 Test St, Vancouver", "postal_code": "V6B 1A1", "notes": "verify",
+    "payment_method": "cash",
 })
 o = order["order"]
 assert o["status"] == "awaiting_payment" and o["total_cents"] == 6500
 assert o["payment_status"] == "awaiting_payment" and o["fulfilment_status"] == "received", o
 assert o["delivery_in_zone"] == 1
-assert order["etransfer_is_placeholder"] is True
-assert o.get("fulfilment") == "delivery" and o.get("payment_method") == "etransfer"
+assert order["etransfer_is_placeholder"] is False
+assert o.get("fulfilment") == "delivery" and o.get("payment_method") == "cash"
 # WhatsApp secrets are set now (test recipient = the user's phone), so the
 # notification is attempted and usually sent; with no secrets it would be
 # "not_configured". Either way the order must succeed.
 assert o.get("whatsapp_status") in ("sent", "not_configured", "failed"), o
-print("delivery order placed:", o["order_number"], "awaiting_payment, in-zone, placeholder e-transfer shown, WhatsApp", o.get("whatsapp_status"))
+print("delivery order placed:", o["order_number"], "awaiting_payment, in-zone, real e-transfer email, WhatsApp", o.get("whatsapp_status"))
 
 # Pickup + cash order: no address, no postal code — must complete, and the
 # order must record pickup/cash (the UI shows no e-transfer details for it).
@@ -212,11 +267,11 @@ print("order listed under payment_status=awaiting_payment, WhatsApp status visib
 
 # Two independent tracks on the delivery order: pay, then work the order.
 def set_order(order_id, **kwargs):
-    # updateOrderStatus, tolerating the urllib retry artifact: if a
-    # request lands but its response is lost (RemoteDisconnected /
-    # truncated chunked read), req() retries it and the retry is
-    # rejected as "Cannot move X to X". Re-read the order and confirm
-    # the target state is already set instead of failing the run.
+    # updateOrderStatus, tolerating a lost response: if a request lands
+    # but its response is lost, a retry is rejected as "Cannot move X
+    # to X". Re-read the order and confirm the target state is already
+    # set instead of failing the run. (With curl this should not
+    # trigger, but keep the tolerance.)
     try:
         return actions("updateOrderStatus", {"order_id": order_id, **kwargs})
     except AssertionError as e:
@@ -293,10 +348,9 @@ actions("activateMenu", {"menu_id": real_menu_id})
 final = actions("getVendorPage", {"slug": "ambula"})
 assert final["menu"]["menu_date"] == "2026-12-11", final["menu"]
 orders = actions("listOrders", {"slug": "ambula"})
-# Live data ends clean apart from the seeded example order (is_example=1),
-# which stays so the vendor can see what an order looks like.
-real_orders = [x for x in orders["orders"] if not x.get("is_example")]
-assert real_orders == [], real_orders
-assert any(x["order_number"] == "AMB-EX-1000" and x.get("is_example") for x in orders["orders"]), orders["orders"]
-print("test orders + test menu deleted; live data clean apart from the example order AMB-EX-1000, real Dec 11 menu current")
+# Live data ends clean: no real orders, and the seeded example order
+# AMB-EX-1000 was deleted per the Dec 10 UI/UX brief (P0-8) — it no
+# longer sits in the dashboard.
+assert orders["orders"] == [], orders["orders"]
+print("test orders + test menu deleted; live data clean (example order AMB-EX-1000 already deleted), real Dec 11 menu current")
 print("WEB VERIFICATION PASSED")

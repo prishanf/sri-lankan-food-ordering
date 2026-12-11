@@ -35,10 +35,13 @@ Live: **https://food.prishanfernando.com/** (Cloudflare Worker + D1)
 `food.prishanfernando.com/?vendor=ambula`):
 
 - Vendor header (logo, name, tagline, phone) + this week's special,
-  with the vendor's own menu flyer as the hero image.
+  with the vendor's menu flyer as a thumbnail that opens full-screen.
 - Pack builder: pick the 5-curries pack ($65) or all-7 pack ($90). On the
   5-pack the page lets the customer choose exactly 5 dishes and refuses
-  a 6th; on the 7-pack all 7 are included.
+  a 6th; on the 7-pack all 7 are included. A sticky bar on mobile (and a
+  sticky "Your order" card on desktop) always shows the live total and
+  the Place order button; validation errors appear inline under the
+  step they belong to.
 - Extras (e.g. Chicken Fried Rice) — price on request.
 - Live deadline countdown; after the deadline the page closes ordering.
 - Delivery check: enter a postal code, get an in/out-of-zone answer.
@@ -46,21 +49,27 @@ Live: **https://food.prishanfernando.com/** (Cloudflare Worker + D1)
   address (delivery only), notes. Confirmation shows the order number
   and the vendor's e-transfer email with the amount.
 
-**Vendor view** (same app, Vendor tab — phone-simple):
+**Vendor portal** (`/vendor`, `/vendor/orders`, `/vendor/menu`,
+`/vendor/profile` — phone-first, deep-linkable):
 
-- Sign in by picking your business, then PIN or an emailed link.
-- **Orders** — readable cards with customer / order sections, a
-  payment badge and a fulfilment badge, and per-track controls:
-  payment `awaiting_payment → paid` (or refunded/cancelled) and
-  fulfilment `received → preparing → ready → delivered` or
-  `picked up`. Workflow filter chips (To pay / Paid / Preparing /
-  Ready / Done / Cancelled).
-- **Publish menu** — publish next week's menu (label, date, deadline,
-  dishes, packs, flyer photo) from a form.
+- Sign in by picking your business, then PIN (auto-submits on the
+  6th digit) or an emailed link.
+- **Orders** — summary strip (To pay / To prepare / Ready), filter
+  chips defaulting to "Needs action", readable cards with customer /
+  order sections, a payment badge and a fulfilment badge (the stored
+  `received` status is shown as **"New"**), and one primary action
+  per card (the next logical step); other actions live under
+  "⋯ More" with confirm sheets for destructive ones. Orders refresh
+  every 30 s with a new-order badge, and timestamps are relative
+  Vancouver times ("Today 1:43 PM · 3 h ago").
+- **Menu** — publish next week's menu (label, date, deadline with
+  the real Vancouver offset, dishes, packs, flyer photo resized to
+  1200px) with a review & publish confirmation; a draft is kept if
+  you leave mid-way.
 - **Profile** — edit name, tagline, phone, email, e-transfer email,
-  delivery area/notes and centre, upload a logo, copy the shareable
-  ordering link, change the PIN. Pause ordering with one tap when
-  sold out.
+  delivery area/notes and centre, upload a logo, copy/share/open the
+  ordering link, change the PIN. Pause ordering with the
+  "Taking orders" switch (asks for confirmation) when sold out.
 
 **Multi-vendor:** a second vendor (e.g. Grandma Menu) is just another
 row in `vendors` with its own menus, dishes and packs — it appears in
@@ -139,8 +148,10 @@ how to add a vendor or publish a new week's menu.
   Worker secret.
 - **E-transfer email is a placeholder.** The seed uses
   `vendor-etransfer@example.com` — the vendor's real address is not on
-  the flyer. Replace it before taking real orders; the app shows a
-  placeholder badge until then.
+  the flyer. Until a real address is saved, e-transfer orders are
+  refused (cash still works), publishing a new menu is blocked, and
+  the vendor dashboard shows a banner linking to Profile. Replace it
+  before taking real orders.
 - **Delivery check is a postal-code prefix check** (BC Lower Mainland
   codes start with V). The vendor confirms delivery on each order.
 - **Extras are price on request** — the flyer lists no prices for them.

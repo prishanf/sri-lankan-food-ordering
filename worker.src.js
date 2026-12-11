@@ -750,6 +750,15 @@ async function placeOrder(db, args, env) {
   if (!["delivery", "pickup"].includes(fulfilment)) throw new Error("fulfilment must be delivery or pickup");
   const paymentMethod = args.payment_method === undefined || args.payment_method === null ? "etransfer" : reqStr(args.payment_method, "payment_method", 20);
   if (!["etransfer", "cash"].includes(paymentMethod)) throw new Error("payment_method must be etransfer or cash");
+  if (
+    paymentMethod === "etransfer" &&
+    typeof vendor.etransfer_email === "string" &&
+    vendor.etransfer_email.endsWith("@example.com")
+  ) {
+    throw new Error(
+      "This vendor has not set up e-transfer payments yet — choose Cash or contact the vendor",
+    );
+  }
   const customerName = reqStr(args.customer_name, "customer_name", 200);
   const customerPhone = reqStr(args.customer_phone, "customer_phone", 50);
   // Pickup orders have no delivery address — the customer collects the
@@ -1065,7 +1074,7 @@ async function publishMenu(db, args, env, auth) {
     if (typeof imageB64 !== "string" || !imageB64.startsWith("data:image/")) {
       throw new Error("image_b64 must be a data:image/... URL");
     }
-    if (imageB64.length > 600000) throw new Error("flyer image is too large — try a smaller photo");
+    if (imageB64.length > 900000) throw new Error("flyer image is too large — try a smaller photo");
   }
   // The new menu becomes the current one; older active menus are archived.
   await qRun(db, "UPDATE menus SET status = 'archived' WHERE vendor_id = ? AND status = 'active'", [vendor.id]);
@@ -1197,6 +1206,10 @@ async function setVendorPin(db, args, env, auth) {
 // Who is signed in right now (vendor session cookie)? Returns the
 // vendor or null — the Vendor tab uses this to skip the login picker
 // when a session is already valid. Public endpoint, no slug needed.
+async function adminWhoAmI(db, args, env, auth) {
+  return { loggedIn: Boolean(auth && auth.admin) };
+}
+
 async function whoAmI(db, args, env, auth) {
   if (!auth || !auth.vendor) return { vendor: null };
   const v = await qFirst(db, "SELECT * FROM vendors WHERE id = ?", [auth.vendor.vendorId]);
@@ -1535,6 +1548,7 @@ const ACTIONS = {
   // Super-admin (admin session or MCP bearer)
   adminLogin,
   adminLogout,
+  adminWhoAmI,
   adminListVendors,
   adminAddVendor,
   adminUpdateVendor,
@@ -1610,7 +1624,7 @@ const TOOLS = [
   {
     name: "place_order",
     description:
-      "Place an order for a vendor's current menu. dish_ids must list exactly as many curries as the pack includes (5 for the 5-curries pack, 7 for the all-7 pack). Optional fulfilment: delivery (default, needs an address) or pickup (no address needed — the customer collects the order). Optional payment_method: etransfer (default — the result gives the vendor's e-transfer email and the order number to put in the transfer message) or cash (pay in cash on delivery/pickup, no e-transfer details). The order starts with payment awaiting_payment and fulfilment received until the vendor confirms the transfer arrived. If WhatsApp is configured, the vendor also gets a WhatsApp message with the order details; the order result reports its delivery status (sent / failed / not_configured).",
+      "Place an order for a vendor's current menu. dish_ids must list exactly as many curries as the pack includes (5 for the 5-curries pack, 7 for the all-7 pack). Optional fulfilment: delivery (default, needs an address) or pickup (no address needed — the customer collects the order). Optional payment_method: etransfer (default — the result gives the vendor's e-transfer email and the order number to put in the transfer message) or cash (pay in cash on delivery/pickup, no e-transfer details). The order starts with payment awaiting_payment and fulfilment received (shown to vendors as New) until the vendor confirms the transfer arrived. If WhatsApp is configured, the vendor also gets a WhatsApp message with the order details; the order result reports its delivery status (sent / failed / not_configured).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1662,7 +1676,7 @@ const TOOLS = [
   {
     name: "list_orders",
     description:
-      "List a vendor's orders, newest first, with customer, pack, dishes picked, address, phone, total, fulfilment (delivery/pickup), payment method (etransfer/cash), payment_status (awaiting_payment, paid, refunded, cancelled) and fulfilment_status (received, preparing, ready, delivered, picked_up, cancelled). Optionally filter by payment_status, fulfilment_status, or the legacy single status.",
+      "List a vendor's orders, newest first, with customer, pack, dishes picked, address, phone, total, fulfilment (delivery/pickup), payment method (etransfer/cash), payment_status (awaiting_payment, paid, refunded, cancelled) and fulfilment_status (received — displayed as New, preparing, ready, delivered, picked_up, cancelled). Optionally filter by payment_status, fulfilment_status, or the legacy single status.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1685,7 +1699,7 @@ const TOOLS = [
   {
     name: "update_order_status",
     description:
-      "Update an order's payment and/or fulfilment status, independently. Payment: awaiting_payment -> paid when the customer's e-transfer arrives (cash orders are paid on delivery or pickup); a paid order can be refunded; cancelling an unpaid order also cancels its payment. Fulfilment: received -> preparing -> ready -> delivered, or picked_up when the customer collects it; cancel while the order is still open. Give payment_status and/or fulfilment_status. The legacy single `status` still works and maps to both tracks (awaiting_payment = unpaid + received, confirmed = paid + received, ready = paid + ready, delivered/picked_up = paid + delivered/picked_up, cancelled = cancelled on both; cancelling a paid order this way refunds it).",
+      "Update an order's payment and/or fulfilment status, independently. Payment: awaiting_payment -> paid when the customer's e-transfer arrives (cash orders are paid on delivery or pickup); a paid order can be refunded; cancelling an unpaid order also cancels its payment. Fulfilment: received (displayed as New) -> preparing -> ready -> delivered, or picked_up when the customer collects it; cancel while the order is still open. Give payment_status and/or fulfilment_status. The legacy single `status` still works and maps to both tracks (awaiting_payment = unpaid + received, confirmed = paid + received, ready = paid + ready, delivered/picked_up = paid + delivered/picked_up, cancelled = cancelled on both; cancelling a paid order this way refunds it).",
     inputSchema: {
       type: "object",
       properties: {
@@ -1707,14 +1721,14 @@ const TOOLS = [
   {
     name: "publish_menu",
     description:
-      "Publish a vendor's next weekly menu. The new menu becomes the current one; the previous active menu is archived. Dishes are {name, detail, category (curry|extra), is_halal, price_cents}; packs are {name, dish_count, price_cents, freebies}. deadline_at is an ISO date/time with the Vancouver offset, e.g. 2026-12-17T18:00:00-07:00. Optional image_b64: a data:image/... URL of the week's flyer photo, shown as the hero on the customer page.",
+      "Publish a vendor's next weekly menu. The new menu becomes the current one; the previous active menu is archived. Dishes are {name, detail, category (curry|extra), is_halal, price_cents}; packs are {name, dish_count, price_cents, freebies}. deadline_at is an ISO date/time with the Vancouver offset, e.g. 2026-12-17T18:00:00-08:00. Optional image_b64: a data:image/... URL of the week's flyer photo, shown as the hero on the customer page.",
     inputSchema: {
       type: "object",
       properties: {
         vendor_slug: { type: "string" },
         label: { type: "string" },
         menu_date: { type: "string", description: "YYYY-MM-DD" },
-        deadline_at: { type: "string", description: "ISO date/time, e.g. 2026-12-17T18:00:00-07:00" },
+        deadline_at: { type: "string", description: "ISO date/time, e.g. 2026-12-17T18:00:00-08:00" },
         dishes: { type: "array", items: { type: "object" } },
         packs: { type: "array", items: { type: "object" } },
         image_b64: { type: "string", description: "Optional data:image/... URL of the week's flyer photo" },
@@ -2082,207 +2096,456 @@ function pageHtml() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1d4d2b">
+<meta name="description" content="Order home-cooked Sri Lankan food from BC vendors.">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="/manifest.webmanifest">
 <title>Sri Lankan Food Ordering</title>
 <style>
-:root{--green:#1d4d2b;--green2:#2c6b3f;--cream:#faf6ee;--card:#fffdf7;--ink:#26221a;--muted:#6f6a5c;--red:#b3341f;--gold:#d9a441;--line:#e5dcc8;--ok:#1e7a34}
+:root{
+--green-900:#143a20;--green-700:#1d4d2b;--green:#1d4d2b;--green-600:#2c6b3f;--green2:#2c6b3f;--green-50:#eef6ee;
+--cream-50:#faf6ee;--cream:#faf6ee;--surface:#fffdf7;--card:#fffdf7;--ink:#26221a;--muted:#5f5a4c;
+--line:#e5dcc8;--input-line:#d6cbb0;--gold:#d9a441;--red-700:#b3341f;--red:#b3341f;
+--amber-100:#fff4d6;--amber-800:#7a5b00;--blue-100:#dbeafe;--blue-800:#1d4ed8;
+--purple-100:#e9d5ff;--purple-800:#6b21a8;--ok-100:#dcfce7;--ok-800:#166534;
+--fs-display:28px;--fs-h1:24px;--fs-h2:20px;--fs-h3:17px;--fs-body:16px;--fs-small:14px;--fs-micro:12px;
+--space-1:4px;--space-2:8px;--space-3:12px;--space-4:16px;--space-5:20px;--space-6:24px;--space-8:32px;--space-10:40px;--space-12:48px;
+--r-sm:8px;--r-md:12px;--r-lg:16px;--r-pill:999px;
+}
 *{box-sizing:border-box}
-body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--cream);color:var(--ink);line-height:1.45}
-.wrap{max-width:640px;margin:0 auto;padding:0 14px 92px}
-header{background:var(--green);color:#fff;padding:18px 16px 14px;text-align:center}
-header h1{margin:0;font-size:26px;letter-spacing:.5px}
-header .tag{opacity:.9;font-size:14px;margin-top:2px}
-header .phone{margin-top:6px;font-size:14px}
-header .phone a{color:#ffe9a8;text-decoration:none}
-.hero{margin:14px 0 0;border-radius:14px;overflow:hidden;box-shadow:0 2px 10px rgba(0,0,0,.18)}
-.hero img{display:block;width:100%;height:auto}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:14px}
-.card h2{margin:0 0 4px;font-size:19px;color:var(--green)}
-.card h3{margin:14px 0 6px;font-size:16px;color:var(--green)}
-.muted{color:var(--muted);font-size:13px}
-.deadline{background:#fff4d6;border:1px solid var(--gold);border-radius:12px;padding:12px;margin-top:14px;text-align:center}
-.deadline .big{font-size:22px;font-weight:700;color:var(--red)}
-.deadline.closed{background:#fdeceb;border-color:#e0a49c}
-.deadline.closed .big{color:var(--red)}
-.pack{display:block;border:2px solid var(--line);border-radius:12px;padding:12px;margin-top:8px;cursor:pointer;background:#fff}
-.pack.sel{border-color:var(--green);background:#eef6ee}
-.pack .name{font-weight:700;font-size:17px}
-.pack .price{font-size:22px;font-weight:800;color:var(--green)}
-.pack .free{color:var(--muted);font-size:13px}
-.dish{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px;background:#fff;cursor:pointer}
-.dish.sel{border-color:var(--green);background:#eef6ee}
-.dish.dis{opacity:.55;cursor:not-allowed}
-.dish input{margin-top:3px;width:18px;height:18px;accent-color:var(--green)}
-.dish .nm{font-weight:600}
-.dish .dt{color:var(--muted);font-size:13px}
-.badge{display:inline-block;background:var(--green);color:#fff;border-radius:20px;padding:1px 8px;font-size:11px;margin-left:6px;vertical-align:1px}
+html{scroll-behavior:smooth}
+body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:var(--cream);color:var(--ink);line-height:1.45;font-size:var(--fs-body)}
+h1{font-size:var(--fs-h1);line-height:1.25;margin:0}
+h2{font-size:var(--fs-h2);line-height:1.3;margin:0 0 4px;color:var(--green)}
+h3{font-size:var(--fs-h3);margin:14px 0 6px;color:var(--green)}
+a{color:var(--green-600)}
+:focus-visible{outline:3px solid var(--green-600);outline-offset:2px;border-radius:4px}
+button{font-family:inherit;cursor:pointer}
+.wrap{max-width:640px;margin:0 auto;padding:0 16px 96px}
+@media(min-width:1024px){.wrap{max-width:1200px;padding:0 32px 48px}}
+header.app-header{background:linear-gradient(180deg,var(--green-700),var(--green-900));color:#fff;padding:18px 16px 14px;text-align:center}
+header.app-header h1{margin:0;font-size:var(--fs-display);letter-spacing:.5px;color:#fff}
+header.app-header .tag{opacity:.9;font-size:var(--fs-small);margin-top:2px}
+body.order-route header.app-header,body.vendor-route header.app-header,body.admin-route header.app-header{padding:10px 16px;text-align:left}
+body.order-route header.app-header .tag,body.vendor-route header.app-header .tag,body.admin-route header.app-header .tag{display:none}
+body.order-route header.app-header h1,body.vendor-route header.app-header h1,body.admin-route header.app-header h1{font-size:20px}
+.skip-link{position:absolute;left:-9999px;top:0;background:var(--green-700);color:#fff;padding:12px 16px;z-index:100}
+.skip-link:focus{left:8px;top:8px}
+.page-h2{font-size:22px;margin:20px 0 0}
+.page-sub{font-size:var(--fs-small);color:var(--muted);margin:4px 0 0}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);padding:16px;margin-top:16px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+@media(min-width:1024px){.card{padding:24px}}
+.muted{color:var(--muted);font-size:var(--fs-small)}
+.err{color:var(--red-700);font-size:var(--fs-small);margin:6px 0 0;display:none}
+.err:not(:empty){display:block}
+.field-msg{font-size:var(--fs-small);color:var(--muted);margin:6px 0 0}
+.field-msg:not(:empty){color:var(--ink)}
+input[aria-invalid="true"],textarea[aria-invalid="true"]{border-color:var(--red-700)}
+/* skeletons */
+.skel{border-radius:var(--r-lg);background:#e9e2cf;animation:shimmer 1.2s ease-in-out infinite}
+.skel-card{height:120px;margin-top:16px}
+@keyframes shimmer{0%{opacity:.6}50%{opacity:1}100%{opacity:.6}}
+@media(prefers-reduced-motion:reduce){.skel{animation:none}html{scroll-behavior:auto}*{transition:none!important;animation:none!important}}
+/* directory */
+.vgrid{display:grid;gap:16px;margin-top:16px}
+@media(min-width:640px){.vgrid{grid-template-columns:1fr 1fr}}
+@media(min-width:1200px){.vgrid{grid-template-columns:1fr 1fr 1fr}}
+.vcard{display:flex;gap:12px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);padding:16px;cursor:pointer;text-decoration:none;color:inherit;min-height:112px;position:relative;transition:border-color 120ms ease-out,transform 120ms ease-out}
+.vcard:hover{border-color:var(--green-600)}
+.vcard:active{transform:scale(.98)}
+.vinfo{flex:1;min-width:0}
+.vname{font-size:18px;font-weight:800}
+.vsub{color:var(--muted);font-size:var(--fs-small);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vdeal{font-weight:700;margin-top:4px;font-size:var(--fs-small)}
+.vpacks{margin-top:6px;display:flex;flex-wrap:wrap;gap:6px}
+.price-chip{display:inline-block;background:var(--green-50);border:1px solid var(--green-600);color:var(--green-700);border-radius:var(--r-pill);padding:2px 10px;font-size:var(--fs-small);font-weight:700}
+.vdead{font-size:var(--fs-small);font-weight:700;margin-top:8px}
+.vdead.urgent{color:var(--red-700)}
+.vdead.soon{color:var(--amber-800)}
+.pill-grey{display:inline-block;background:#eee9db;color:var(--muted);border-radius:var(--r-pill);padding:2px 10px;font-weight:700}
+.vchev{font-size:24px;color:var(--muted);align-self:center}
+.vlogo{width:56px;height:56px;border-radius:12px;object-fit:cover;flex:none;background:#e5dcc8}
+.vlogo-ph{display:flex;align-items:center;justify-content:center;background:var(--green);color:#fff;font-size:28px;font-weight:800}
+.vlogo-lg{width:96px;height:96px}
+.vlogo-sm{width:32px;height:32px;border-radius:8px;font-size:16px}
+/* buttons */
+.btn,button.btn{display:block;width:100%;min-height:48px;padding:12px 16px;border:0;border-radius:var(--r-md);background:var(--green-700);color:#fff;font-size:16px;font-weight:700;margin-top:16px;cursor:pointer;transition:background 120ms ease-out,transform 120ms ease-out}
+.btn:hover{background:var(--green-900)}
+.btn:active{transform:scale(.98)}
+.btn:disabled{background:#d9d4c6;color:#4d4a40;cursor:not-allowed}
+.btn.red{background:var(--red-700)}
+.btn.ghost{background:#fff;color:var(--green-700);border:2px solid var(--green-700)}
+button.btn.small,button.btn.abtn{width:auto;display:inline-block;min-height:44px;padding:8px 14px;font-size:14px;margin:6px 6px 0 0}
+.linkbtn{background:none;border:0;color:var(--green-600);text-decoration:underline;font-size:14px;padding:8px;min-height:44px}
+.icon-btn{min-width:44px;min-height:44px;padding:8px 12px;border:1px solid var(--line);border-radius:var(--r-md);background:#fff;color:var(--ink);font-size:14px;font-weight:700}
+.call-btn{display:inline-flex;align-items:center;justify-content:center;text-decoration:none}
+/* order page */
+.backlink{display:inline-flex;align-items:center;min-height:44px;font-weight:700;text-decoration:none;margin-top:12px}
+.vhead{display:flex;gap:12px;align-items:flex-start}
+.vhead-info{flex:1;min-width:0}
+.vhead-info h1{font-size:24px}
+.vcontact{margin-top:8px;display:flex;gap:8px}
+.vcontact .btn{margin-top:0}
+.deal-card .deal-line{font-weight:700;margin:4px 0}
+.countdown-line{min-height:24px;font-size:var(--fs-small);font-weight:700;margin:8px 0 0}
+.countdown-line.soon{color:var(--amber-800)}
+.countdown-line.urgent{color:var(--red-700)}
+.flyer-thumb{display:flex;align-items:center;gap:12px;width:100%;text-align:left;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);padding:12px;margin-top:16px;font-size:16px;font-weight:700;color:var(--ink)}
+.flyer-thumb img{width:96px;height:96px;object-fit:cover;border-radius:8px;flex:none}
+.steps-progress{display:flex;gap:6px;flex-wrap:wrap;font-size:14px;color:var(--muted);margin-top:16px;font-weight:600}
+.order-cols{display:block}
+@media(min-width:1024px){
+  .order-cols{display:flex;gap:32px;align-items:flex-start}
+  .order-left{flex:7;min-width:0}
+  .order-right{flex:5;position:sticky;top:24px}
+}
+.summary-card{position:static}
+.sum-row{display:flex;justify-content:space-between;gap:12px;font-size:var(--fs-small);padding:6px 0;border-bottom:1px solid var(--line)}
+.sum-row span{color:var(--muted)}
+.sum-row b{text-align:right}
+.sum-total{display:flex;justify-content:space-between;font-size:22px;font-weight:800;padding:10px 0 0}
+/* sticky order bar (mobile only) */
+#order-bar{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--line);box-shadow:0 -2px 8px rgba(0,0,0,.08);display:flex;align-items:center;gap:12px;padding:10px 16px calc(10px + env(safe-area-inset-bottom));z-index:20}
+#order-bar .bar-left{flex:1;min-width:0;font-size:var(--fs-small);font-weight:700}
+#order-bar .btn{width:auto;margin-top:0;flex:none;white-space:nowrap}
+@media(min-width:1024px){#order-bar{display:none!important}}
+/* packs / dishes */
+.pack{display:flex;gap:12px;align-items:flex-start;border:2px solid var(--line);border-radius:var(--r-md);padding:12px;margin-top:8px;cursor:pointer;background:#fff;position:relative;transition:border-color 120ms ease-out,background 120ms ease-out}
+.pack:hover{border-color:var(--green-600)}
+.pack.sel{border-color:var(--green-700);background:var(--green-50)}
+.pack input{position:absolute;opacity:0;width:1px;height:1px}
+.pack-check{width:24px;height:24px;border-radius:50%;background:var(--green-700);color:#fff;display:none;align-items:center;justify-content:center;flex:none;font-size:14px}
+.pack.sel .pack-check{display:flex}
+.pack-main{flex:1;min-width:0}
+.pack .name{font-weight:700;font-size:17px;display:block}
+.pack .price{font-size:24px;font-weight:800;color:var(--green-700);white-space:nowrap}
+.pack .free{color:var(--muted);font-size:var(--fs-small);display:block;margin-top:2px}
+.badge{display:inline-block;background:var(--green-700);color:#fff;border-radius:20px;padding:1px 8px;font-size:12px;font-weight:700;margin-left:6px;vertical-align:1px}
 .badge.gold{background:var(--gold);color:#3a2c05}
-.notice{background:#fff4d6;border:1px solid var(--gold);border-radius:10px;padding:10px;margin-top:10px;font-size:14px;display:none}
-.notice.show{display:block}
-label{display:block;font-size:13px;font-weight:600;margin-top:12px}
-input[type=text],input[type=tel],input[type=password],input[type=date],input[type=datetime-local],input[type=number],textarea,select{width:100%;padding:11px;border:1px solid #c9c0a8;border-radius:10px;font-size:16px;margin-top:4px;background:#fff;font-family:inherit}
-textarea{min-height:90px}
-button.btn{display:block;width:100%;padding:14px;border:0;border-radius:12px;background:var(--green);color:#fff;font-size:17px;font-weight:700;margin-top:16px;cursor:pointer}
-button.btn:disabled{background:#9a958a;cursor:not-allowed}
-button.btn.red{background:var(--red)}
-button.btn.ghost{background:#fff;color:var(--green);border:2px solid var(--green)}
-button.small{width:auto;display:inline-block;padding:8px 14px;font-size:14px;margin:6px 6px 0 0}
-.chip{display:inline-block;padding:7px 12px;border-radius:20px;border:1px solid var(--line);background:#fff;font-size:13px;margin:4px 4px 0 0;cursor:pointer}
-.chip.sel{background:var(--green);color:#fff;border-color:var(--green)}
-.order{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px;background:#fff;cursor:pointer}
+.badge.live-badge{background:var(--green-50);color:var(--green-700);border:1px solid var(--green-600);font-size:12px}
+.dish{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px;background:#fff;cursor:pointer;min-height:56px}
+.dish.sel{border-color:var(--green-700);background:var(--green-50)}
+.dish.dis{opacity:.55;cursor:not-allowed}
+.dish input{position:absolute;opacity:0;width:1px;height:1px}
+.dish-box{width:24px;height:24px;border:2px solid var(--input-line);border-radius:6px;flex:none;margin-top:2px;display:flex;align-items:center;justify-content:center;font-size:16px;color:#fff}
+.dish.sel .dish-box{background:var(--green-700);border-color:var(--green-700)}
+.dish.sel .dish-box::after{content:"✓"}
+.dish-main{flex:1;min-width:0}
+.dish .nm{font-weight:600}
+.dish .dt{color:var(--muted);font-size:var(--fs-small);display:block}
+.progress{height:8px;background:#eee9db;border-radius:4px;overflow:hidden;margin-top:8px}
+.progress-fill{height:100%;background:var(--green-600);transition:width 180ms ease-out}
+.all7-list{list-style:none;padding:0;margin:8px 0 0;display:flex;flex-wrap:wrap;gap:6px}
+.all7-list li{background:var(--green-50);border:1px solid var(--line);border-radius:var(--r-pill);padding:4px 12px;font-size:var(--fs-small);font-weight:600}
+.sub-label{display:block;font-size:var(--fs-small);font-weight:600;margin-top:8px}
+.sub-label input{margin-top:4px}
+/* segmented control */
 .seg{display:flex;gap:8px;margin-top:8px}
-.seg button{flex:1;padding:14px;border:2px solid var(--line);border-radius:12px;background:#fff;font-size:16px;font-weight:700;color:var(--ink);cursor:pointer}
-.seg button.sel{border-color:var(--green);background:#eef6ee;color:var(--green)}
-.form-row{border:1px solid var(--line);border-radius:10px;padding:10px;margin-top:8px;background:#fff}
+.seg button{flex:1;min-height:48px;padding:12px;border:2px solid var(--line);border-radius:var(--r-md);background:#fff;font-size:16px;font-weight:700;color:var(--ink);cursor:pointer}
+.seg button.sel{border-color:var(--green-700);background:var(--green-50);color:var(--green-700)}
+/* forms */
+label{display:block;font-size:var(--fs-small);font-weight:600;margin-top:12px}
+label .muted{font-weight:400}
+input[type=text],input[type=tel],input[type=password],input[type=email],input[type=date],input[type=datetime-local],input[type=number],textarea,select{width:100%;min-height:48px;padding:11px;border:1px solid var(--input-line);border-radius:var(--r-md);font-size:16px;margin-top:6px;background:#fff;font-family:inherit}
+input:focus,textarea:focus,select:focus{border-color:var(--green-600);outline:3px solid rgba(44,107,63,.25);outline-offset:0}
+textarea{min-height:96px}
+fieldset{border:0;padding:0;margin:12px 0 0}
+fieldset legend{font-size:var(--fs-small);font-weight:600}
+.form-row{border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:8px;background:#fff}
+.form-row label{margin-top:8px}
 .rowline{display:flex;gap:8px;margin-top:8px}
-.rowline input,.rowline select{flex:1;min-width:0;margin-top:0}
-.check{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:600;margin-top:0;flex:1}
-.check input{width:20px;height:20px;accent-color:var(--green)}
-input[type=file]{font-size:15px;padding:8px 0}
+.rowline>*{flex:1;min-width:0}
+.field-col{display:flex;flex-direction:column}
+.price-input{display:flex;align-items:center;gap:6px}
+.price-input span{font-weight:700}
+.price-input input{margin-top:6px}
+.stepper{display:flex;align-items:center;gap:8px;margin-top:6px}
+.stepper span{min-width:28px;text-align:center;font-weight:800;font-size:18px}
+.dish-row-head{display:flex;justify-content:space-between;align-items:center}
+.halal-chip{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:var(--r-pill);padding:8px 14px;margin-top:12px;cursor:pointer}
+.halal-chip input{width:20px;height:20px;accent-color:var(--green-700)}
+.dropzone{display:flex;flex-direction:column;gap:8px;align-items:center;justify-content:center;border:2px dashed var(--input-line);border-radius:var(--r-md);padding:24px 16px;text-align:center;cursor:pointer;font-size:16px}
 .flyer-preview{width:100%;border-radius:10px;margin-top:8px}
-.detail-line{margin:8px 0}
-.detail-line b{color:var(--green)}
-.order .top{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
-.order .num{font-weight:800;font-size:16px}
-.status{display:inline-block;border-radius:20px;padding:2px 10px;font-size:12px;font-weight:700}
-.st-awaiting_payment{background:#fff4d6;color:#7a5b00}
-.st-confirmed{background:#dbeafe;color:#1d4ed8}
-.st-ready{background:#e9d5ff;color:#6b21a8}
-.st-delivered{background:#dcfce7;color:#166534}
-.st-picked_up{background:#cffafe;color:#155e75}
-.st-cancelled{background:#fee2e2;color:#991b1b}
-.st-paid{background:#dcfce7;color:#166534}
-.st-refunded{background:#e9d5ff;color:#6b21a8}
-.st-received{background:#dbeafe;color:#1d4ed8}
-.st-preparing{background:#fef3c7;color:#92400e}
-.etransfer{background:#eef6ee;border:1px solid var(--green);border-radius:12px;padding:14px;margin-top:14px}
+#pub-flyer,#logo-file{position:absolute;opacity:0;width:1px;height:1px}
+.notice{background:var(--amber-100);border:1px solid var(--gold);border-radius:10px;padding:10px;margin-top:10px;font-size:var(--fs-small);display:none}
+.notice.show{display:block}
+.notice.amber{display:block}
+.deadline{background:var(--amber-100);border:1px solid var(--gold);border-radius:12px;padding:12px;margin-top:14px;text-align:center}
+.deadline .big{font-size:22px;font-weight:700;color:var(--red-700)}
+.deadline.closed{background:#fdeceb;border-color:#e0a49c}
+/* confirmation */
+.confirm-card{text-align:center}
+.success-icon{width:64px;height:64px;border-radius:50%;background:var(--ok-100);color:var(--ok-800);font-size:36px;display:flex;align-items:center;justify-content:center;margin:8px auto}
+.order-num{font-size:28px;font-weight:800;margin:6px 0}
+.etransfer{background:var(--green-50);border:1px solid var(--green-700);border-radius:12px;padding:14px;margin-top:14px}
 .etransfer .email{font-size:19px;font-weight:800;word-break:break-all}
-.placeholder-note{background:#fff4d6;border:1px solid var(--gold);border-radius:8px;padding:8px;margin-top:8px;font-size:13px}
-.tabs{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--line);display:flex;justify-content:center;padding:8px 8px calc(8px + env(safe-area-inset-bottom));z-index:10}
-.tabs button{flex:1;max-width:300px;padding:12px;border:0;background:none;font-size:16px;font-weight:700;color:var(--muted);cursor:pointer}
-.tabs button.sel{color:var(--green)}
-footer{text-align:center;color:var(--muted);font-size:12px;margin-top:22px}
-footer a{color:var(--muted);text-decoration:none}
+.pay-steps{margin:12px 0 0;padding-left:20px}
+.pay-steps li{margin-top:4px}
+/* vendor portal */
+.vendor-portal-head{text-align:center;margin:16px 0 0}
+.vp-title{font-size:22px;font-weight:800;color:var(--green-700)}
+.vp-sub{font-size:var(--fs-small);color:var(--muted)}
+.login-card{max-width:420px;margin-left:auto;margin-right:auto}
+.vlogin-row{display:flex;gap:12px;align-items:center;width:100%;min-height:64px;background:#fff;border:1px solid var(--line);border-radius:var(--r-lg);padding:12px;margin-top:10px;text-align:left;font-size:16px;color:var(--ink)}
+.vlogin-row:hover{border-color:var(--green-600)}
+.pin-row{display:flex;gap:8px;align-items:flex-start}
+.pin-row input{flex:1;text-align:center;font-size:24px;letter-spacing:8px;font-family:ui-monospace,Menlo,monospace}
+.pin-row .icon-btn{margin-top:6px;flex:none}
+.email-disclosure{margin-top:16px}
+.email-disclosure summary{min-height:44px;cursor:pointer;font-weight:700;color:var(--green-700);padding:10px 0}
+/* vendor dashboard */
+.vendor-header{position:sticky;top:0;z-index:15;background:var(--cream);display:flex;align-items:center;justify-content:space-between;gap:8px;height:56px;padding:0 4px;border-bottom:1px solid var(--line)}
+.vh-left{display:flex;align-items:center;gap:8px;min-width:0}
+.vh-name{font-weight:800;font-size:17px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.vh-right{display:flex;align-items:center;gap:8px}
+.switch-wrap{display:flex;align-items:center;gap:8px;font-size:var(--fs-small);font-weight:700;margin-top:0}
+.switch{width:52px;height:32px;border-radius:999px;border:0;background:var(--green-600);position:relative;flex:none;padding:0}
+.switch::after{content:"";position:absolute;top:4px;left:28px;width:24px;height:24px;border-radius:50%;background:#fff;transition:left 150ms ease-out}
+.switch.off{background:#9a958a}
+.switch.off::after{left:4px}
+.vendor-side{display:none}
+.vendor-nav{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid var(--line);display:flex;justify-content:center;padding:6px 8px calc(6px + env(safe-area-inset-bottom));z-index:20}
+.vendor-nav button{flex:1;max-width:200px;min-height:44px;border:0;background:none;font-size:15px;font-weight:700;color:var(--muted);cursor:pointer;border-top:3px solid transparent}
+.vendor-nav button.sel{color:var(--green-700);border-top-color:var(--green-700)}
+.orders-head{display:flex;align-items:center;justify-content:space-between;margin-top:16px}
+.orders-head h1{font-size:24px}
+.summary-strip{display:flex;gap:8px;margin-top:12px}
+.summary-strip button{flex:1;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-md);padding:10px 6px;font-size:var(--fs-small);color:var(--muted);min-height:48px}
+.summary-strip button b{display:block;font-size:20px;color:var(--ink)}
+.filter-row{display:flex;gap:8px;overflow-x:auto;scroll-snap-type:x proximity;padding:8px 0;margin-top:8px;-webkit-overflow-scrolling:touch}
+.chip{flex:none;scroll-snap-align:start;display:inline-flex;align-items:center;gap:6px;min-height:40px;padding:8px 14px;border-radius:var(--r-pill);border:1px solid var(--line);background:#fff;font-size:var(--fs-small);font-weight:600;color:var(--ink)}
+.chip.sel{background:var(--green-700);color:#fff;border-color:var(--green-700)}
+.chip-count{background:rgba(0,0,0,.08);border-radius:var(--r-pill);padding:0 7px;font-size:12px}
+.chip.sel .chip-count{background:rgba(255,255,255,.25)}
+.order-grid{display:grid;gap:16px;margin-top:8px}
+@media(min-width:768px){.order-grid{grid-template-columns:1fr 1fr}}
+@media(min-width:1024px){
+  .vendor-shell{display:flex;gap:24px;align-items:flex-start}
+  .vendor-side{display:flex;flex-direction:column;gap:4px;width:240px;flex:none;position:sticky;top:72px;background:var(--surface);border:1px solid var(--line);border-radius:var(--r-lg);padding:12px}
+  .vendor-side button{text-align:left;min-height:44px;border:0;background:none;font-size:16px;font-weight:700;color:var(--ink);padding:10px 12px;border-radius:8px}
+  .vendor-side button.sel{background:var(--green-50);color:var(--green-700)}
+  .vendor-main{flex:1;min-width:0}
+  .vendor-nav{display:none}
+  .vendor-content{max-width:1100px}
+  .order-grid{grid-template-columns:1fr 1fr}
+  .publish-cols{display:flex;gap:24px;align-items:flex-start}
+  .publish-form{flex:6;min-width:0}
+  .preview-card{flex:4;position:sticky;top:72px}
+}
+.order{border:1px solid var(--line);border-radius:var(--r-lg);padding:16px;background:#fff}
+.order-head{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.order-num-btn{background:none;border:0;font-weight:800;font-size:16px;padding:8px 0;min-height:44px;color:var(--ink);text-align:left}
+.order-age{font-size:var(--fs-small);color:var(--muted);white-space:nowrap}
+.order-customer{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:4px}
+.order-line{margin-top:6px;font-size:15px}
+.order-note{background:var(--amber-100);border-radius:8px;padding:8px;margin-top:8px;font-size:var(--fs-small)}
+.pay-chip{display:inline-block;background:var(--green-50);border:1px solid var(--green-600);border-radius:var(--r-pill);padding:0 8px;font-size:13px;font-weight:700}
+.curry-toggle{background:none;border:0;color:var(--green-700);font-weight:700;font-size:var(--fs-small);padding:8px 0;min-height:44px}
+.curry-list{display:none;list-style:none;padding:0;margin:0}
+.curry-list.open{display:block}
+.curry-list li{padding:4px 0;font-size:15px}
+.status-block{margin-top:8px;border-top:1px solid var(--line);padding-top:8px}
+.status-row{display:flex;justify-content:space-between;align-items:center;padding:4px 0}
+.status-label{font-size:var(--fs-small);font-weight:700;color:var(--muted)}
+.status{display:inline-block;border-radius:var(--r-pill);padding:3px 10px;font-size:12px;font-weight:700;min-height:24px}
+.st-awaiting_payment{background:var(--amber-100);color:var(--amber-800)}
+.st-confirmed{background:var(--blue-100);color:var(--blue-800)}
+.st-ready{background:var(--purple-100);color:var(--purple-800)}
+.st-delivered,.st-picked_up{background:var(--ok-100);color:var(--ok-800)}
+.st-cancelled{background:#fee2e2;color:#991b1b}
+.st-paid{background:var(--ok-100);color:var(--ok-800)}
+.st-refunded{background:var(--purple-100);color:var(--purple-800)}
+.st-received{background:var(--blue-100);color:var(--blue-800)}
+.st-preparing{background:#fef3c7;color:#92400e}
+.wa-warn{font-size:var(--fs-small);color:var(--red-700);margin-top:8px}
+.order-actions{display:flex;gap:8px;margin-top:8px}
+.order-actions .btn{flex:1;margin-top:0}
+.osec{margin-top:10px}
+.olab{font-size:12px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.track{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
+.tlab{font-size:13px;font-weight:700;color:var(--muted)}
+button.btn.abtn{width:auto;flex:1;min-width:120px;padding:12px 8px;font-size:15px;margin-top:0}
+.detail-head{margin-top:16px}
+.detail-head h1{margin-top:8px}
+.timeline{list-style:none;padding:0;margin:8px 0 0}
+.timeline li{padding:6px 0 6px 24px;position:relative}
+.timeline li::before{content:"";position:absolute;left:6px;top:12px;width:10px;height:10px;border-radius:50%;background:var(--line)}
+.timeline li.done::before{background:var(--green-600)}
+.detail-actions .btn{margin-top:8px}
+/* sheets / toast */
+#sheet{display:none}
+.sheet-backdrop{position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:30}
+.sheet{position:fixed;left:0;right:0;bottom:0;background:var(--surface);border-radius:16px 16px 0 0;padding:20px 16px calc(20px + env(safe-area-inset-bottom));z-index:31;box-shadow:0 8px 24px rgba(0,0,0,.18);max-width:640px;margin:0 auto}
+#toast{position:fixed;left:50%;transform:translateX(-50%) translateY(16px);bottom:96px;background:var(--ink);color:#fff;padding:12px 20px;border-radius:var(--r-pill);font-size:var(--fs-small);font-weight:700;opacity:0;pointer-events:none;transition:opacity 180ms ease-out,transform 180ms ease-out;z-index:40;max-width:90vw;text-align:center}
+#toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+/* profile */
+.logo-row{display:flex;align-items:center;gap:12px;margin-top:8px}
+.avatar-btn{display:inline-flex;align-items:center;min-height:44px;padding:10px 16px;border:2px solid var(--green-700);border-radius:var(--r-md);color:var(--green-700);font-weight:700;cursor:pointer;margin-top:0}
+.share-row{display:flex;gap:8px;align-items:flex-start}
+.share-row input{flex:1;min-width:0}
+.share-row .btn{width:auto;margin-top:6px;flex:none}
+.save-bar{position:sticky;bottom:72px;background:var(--ink);color:#fff;border-radius:var(--r-md);padding:12px 16px;display:flex;align-items:center;gap:12px;margin-top:16px;z-index:10}
+.save-bar span{flex:1;font-weight:700}
+.save-bar .btn{margin-top:0;width:auto}
+.save-bar .btn.ghost{background:transparent;color:#fff;border-color:#fff}
+@media(min-width:1024px){.save-bar{bottom:16px}}
+/* publish */
+.publish-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-top:16px}
+.mini-preview{background:var(--green-50);border:1px solid var(--line);border-radius:var(--r-md);padding:12px;margin-bottom:12px}
+/* admin */
 .audit{font-size:13px;line-height:1.5}
 .audit .a-row{border-bottom:1px solid var(--line);padding:8px 0}
 .audit .a-act{font-weight:700}
 .audit .a-who{color:var(--muted)}
-.vsub{color:var(--muted);font-size:13px}
-.vhead{display:flex;gap:12px;align-items:flex-start}
-.vlogo{width:56px;height:56px;border-radius:12px;object-fit:cover;flex:none;background:#e5dcc8}
-.vlogo-ph{display:flex;align-items:center;justify-content:center;background:var(--green);color:#fff;font-size:28px;font-weight:800}
-.vlogo-lg{width:96px;height:96px}
-.vcard{display:flex;gap:12px;background:#fff;border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:10px;cursor:pointer}
-.vinfo{flex:1;min-width:0}
-.vname{font-size:18px;font-weight:800}
-.vdeal{font-weight:700;margin-top:4px}
-.vpacks{color:var(--muted);font-size:14px}
-.vdead{font-size:13px;color:var(--red);font-weight:700;margin-top:2px}
-.osec{margin-top:10px}
-.olab{font-size:11px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
-.track{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px solid var(--line)}
-.tlab{font-size:13px;font-weight:700;color:var(--muted)}
-button.btn.abtn{width:auto;flex:1;min-width:120px;padding:12px 8px;font-size:15px;margin-top:0}
-.share-row{display:flex;gap:8px;align-items:flex-start}
-.share-row input{flex:1;min-width:0}
-.share-row .btn{width:auto;margin-top:4px;flex:none}
-body.admin-route .tabs{display:none}
+footer{text-align:center;color:var(--muted);font-size:12px;margin-top:22px}
+footer a{color:var(--green-600)}
 body.admin-route footer{display:none}
+body.vendor-route .wrap{padding-bottom:96px}
+
 </style>
 </head>
 <body>
-<header>
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="app-header">
   <h1>Sri Lankan Food Ordering</h1>
   <div class="tag">Home food from Sri Lankan vendors in BC, Canada</div>
 </header>
-<div class="wrap">
+<main id="main"><div class="wrap">
   <div id="view-home"></div>
   <div id="view-order" style="display:none"></div>
   <div id="view-vendor" style="display:none"></div>
   <div id="view-admin" style="display:none"></div>
-  <footer>Built for the vendors of SriLankan FOOD in BC, Canada.</footer>
-</div>
-<nav class="tabs">
-  <button id="tab-home" class="sel" onclick="showTab('home')">Vendors</button>
-  <button id="tab-vendor" onclick="showTab('vendor')">Vendor</button>
-</nav>
+  <footer><span id="site-footer"></span> <a href="/vendor">Vendor sign-in</a></footer>
+</div></main>
+<div id="order-bar" style="display:none"><span class="bar-left" id="bar-left"></span><button class="btn" id="bar-place" onclick="submitOrder()">Place order</button></div>
+<div id="sheet"></div>
+<div id="toast" role="status" aria-live="polite"></div>
 <script>
-var state = { data: null, directory: null, dirNotice: '', vendorSlug: null, vendor: null, loginVendor: null, vendorSection: 'orders', profile: null, profileLogo: undefined, profileNotice: '', packId: null, dishes: {}, extras: {}, zoneMsg: '', zone: null, orders: [], filter: 'all', clockOffset: 0, ticking: false, fulfilment: 'delivery', payMethod: 'etransfer', form: {}, detailId: null, pub: null, pubOpen: false, confirmDeleteId: null, adminDetail: false, admin: { loggedIn: false, vendors: [], orders: [], audit: [], filter: 'all', detailId: null, showAdd: false, editingId: null, pinForId: null, add: {}, edit: {}, notice: '' } };
+
+var FOOTER_TEXT = 'Built for the Sri Lankan Food in BC, Canada community.';
+var state = { data: null, directory: null, dirNotice: '', vendorSlug: null, vendor: null, loginVendor: null, vendorSection: 'orders', vendorRoute: 'orders', profile: null, profileLogo: undefined, profileNotice: '', profileDirty: false, packId: null, dishes: {}, extras: {}, extraQty: {}, zoneMsg: '', zone: null, orders: [], filter: 'needs_action', clockOffset: 0, ticking: false, fulfilment: 'delivery', payMethod: 'etransfer', form: {}, detailId: null, pub: null, pubSaved: '', confirmDeleteId: null, adminDetail: false, pollTimer: null, pollCount: -1, newCount: 0, dismissedExample: false, flyerOpen: false, orderMoreId: null, admin: { loggedIn: false, vendors: [], orders: [], audit: [], filter: 'needs_action', detailId: null, showAdd: false, editingId: null, pinForId: null, add: {}, edit: {}, notice: '' } };
+try { state.dismissedExample = localStorage.getItem('dismissedExample') === '1'; } catch (e) {}
 function esc(s) { return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
 function api(action, args) {
   return fetch('/actions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: action, args: args || {} }) })
     .then(function (r) { return r.json().then(function (j) { if (!j.ok) { var e = new Error(j.error || 'Request failed'); e.status = r.status; throw e; } return j; }); });
 }
-function showTab(t) {
-  document.getElementById('view-home').style.display = t === 'home' ? '' : 'none';
-  document.getElementById('view-order').style.display = t === 'order' ? '' : 'none';
-  document.getElementById('view-vendor').style.display = t === 'vendor' ? '' : 'none';
-  document.getElementById('view-admin').style.display = t === 'admin' ? '' : 'none';
-  document.getElementById('tab-home').className = (t === 'home' || t === 'order') ? 'sel' : '';
-  document.getElementById('tab-vendor').className = t === 'vendor' ? 'sel' : '';
-  if (t === 'home' && !state.directory) loadDirectory();
-  if (t === 'vendor') loadVendor();
-  if (t === 'admin') loadAdmin();
-}
+function money(c) { return '$' + (c / 100).toFixed(2); }
 function fmtDate(iso) {
   var d = new Date(iso + 'T12:00:00');
   return d.toLocaleDateString(undefined, { weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' });
 }
-function money(c) { return '$' + (c / 100).toFixed(2); }
-function waLabel(s) { if (s === 'sent') return 'sent'; if (s === 'failed') return 'failed to send'; return 'not configured'; }
-function curries() { return (state.data ? state.data.dishes : []).filter(function (d) { return d.category === 'curry'; }); }
-function extras() { return (state.data ? state.data.dishes : []).filter(function (d) { return d.category === 'extra'; }); }
-function selPack() { return (state.data ? state.data.packs : []).find(function (p) { return p.id === state.packId; }) || null; }
-function pickedCount() { return Object.keys(state.dishes).length; }
-
+function fmtDeadline(iso) {
+  var d = new Date(iso);
+  return d.toLocaleString('en-CA', { timeZone: 'America/Vancouver', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' });
+}
+function relTime(iso) {
+  var t = Date.parse(iso);
+  if (isNaN(t)) return iso;
+  var now = Date.now() + state.clockOffset;
+  var diff = now - t;
+  var mins = Math.floor(diff / 60000);
+  var when = new Date(t).toLocaleString('en-CA', { timeZone: 'America/Vancouver', weekday: 'short', hour: 'numeric', minute: '2-digit' });
+  if (mins < 1) return when + ' · just now';
+  if (mins < 60) return when + ' · ' + mins + ' min ago';
+  var hrs = Math.floor(mins / 60);
+  if (hrs < 24) return when + ' · ' + hrs + ' h ago';
+  var days = Math.floor(hrs / 24);
+  return when + ' · ' + days + ' d ago';
+}
+function ageShort(iso) {
+  var t = Date.parse(iso);
+  if (isNaN(t)) return '';
+  var mins = Math.floor((Date.now() + state.clockOffset - t) / 60000);
+  if (mins < 1) return 'just now';
+  if (mins < 60) return mins + ' min ago';
+  var hrs = Math.floor(mins / 60);
+  if (hrs < 24) return hrs + ' h ago';
+  return Math.floor(hrs / 24) + ' d ago';
+}
+function toast(msg) {
+  var el = document.getElementById('toast');
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(function () { el.classList.remove('show'); }, 2600);
+}
+function openSheet(html) {
+  var s = document.getElementById('sheet');
+  s.innerHTML = '<div class="sheet-backdrop" onclick="closeSheet()"></div><div class="sheet" role="dialog" aria-modal="true">' + html + '</div>';
+  s.style.display = 'block';
+}
+function closeSheet() {
+  var s = document.getElementById('sheet');
+  s.style.display = 'none';
+  s.innerHTML = '';
+  state.orderMoreId = null;
+}
+function confirmSheet(o) {
+  // o: {title, body, okLabel, danger, onOk}
+  window._confirmOk = o.onOk;
+  openSheet('<h2 style="margin-top:0">' + esc(o.title) + '</h2><p>' + esc(o.body) + '</p>'
+    + '<button class="btn' + (o.danger ? ' red' : '') + '" onclick="closeSheet();window._confirmOk()"> ' + esc(o.okLabel) + '</button>'
+    + '<button class="btn ghost" onclick="closeSheet()">Cancel</button>');
+}
+function copyText(txt, doneMsg) {
+  var done = function () { toast(doneMsg || 'Copied'); };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(txt).then(done, function () { done(); });
+  } else { done(); }
+}
+function showView(name) {
+  ['home', 'order', 'vendor', 'admin'].forEach(function (n) {
+    document.getElementById('view-' + n).style.display = n === name ? '' : 'none';
+  });
+  document.body.className = name === 'vendor' ? 'vendor-route' : name === 'admin' ? 'admin-route' : name === 'order' ? 'order-route' : '';
+  document.getElementById('site-footer').textContent = FOOTER_TEXT;
+  document.getElementById('order-bar').style.display = 'none';
+}
+function skeleton(html) { return '<div class="skeleton-wrap" aria-hidden="true">' + html + '</div>'; }
 function load() {
-  // Magic-link sign-in works from any URL: verify first, then open the
-  // Vendor tab (loadVendor picks up the new session).
   var q = new URLSearchParams(location.search);
   var token = q.get('token');
   if (token) {
     api('verifyMagicLink', { token: token }).then(function () {
-      history.replaceState(null, '', location.pathname);
-      showTab('vendor');
+      history.replaceState(null, '', '/vendor/orders');
+      openVendorRoute('orders');
     }).catch(function () {
-      history.replaceState(null, '', location.pathname);
-      showTab('vendor');
+      history.replaceState(null, '', '/vendor/orders');
+      openVendorRoute('orders');
     });
     return;
   }
-  // Admin lives only at /admin — no tab, no footer link.
   var path = location.pathname;
-  if (path === '/admin' || path === '/admin/') {
-    document.body.classList.add('admin-route');
-    api('getDirectory', {}).then(function (j) {
-      state.directory = j;
-      state.data = { admin_setup: j.admin_setup, email_signin_available: j.email_signin_available };
-      showTab('admin');
-    }).catch(function (e) {
-      document.getElementById('view-admin').innerHTML = '<div class="card"><h2>Admin</h2><p class="muted">' + esc(e.message) + '</p></div>';
-      showTab('admin');
-    });
+  if (path === '/admin' || path === '/admin/') { loadAdmin(); return; }
+  if (path === '/vendor' || path === '/vendor/' || path.indexOf('/vendor/') === 0) {
+    var seg = path.replace('/vendor', '').replace(/^\\//, '');
+    openVendorRoute(seg === '' ? 'orders' : seg);
     return;
   }
   var slug = q.get('vendor');
   if (slug) { loadVendorPage(slug); return; }
   loadDirectory();
 }
+window.addEventListener('popstate', function () { load(); });
 function loadDirectory() {
+  document.getElementById('view-home').innerHTML = skeleton('<div class="skel skel-card"></div><div class="skel skel-card"></div><div class="skel skel-card"></div>');
+  showView('home');
   api('getDirectory', {}).then(function (j) {
     state.directory = j;
     renderHome();
-    showTab('home');
   }).catch(function (e) {
-    document.getElementById('view-home').innerHTML = '<div class="card"><h2>Could not load vendors</h2><p class="muted">' + esc(e.message) + '</p></div>';
-    showTab('home');
+    document.getElementById('view-home').innerHTML = '<div class="card"><h2>Could not load vendors</h2><p class="muted">' + esc(e.message) + '</p><button class="btn" onclick="loadDirectory()">Try again</button></div>';
   });
 }
 function loadVendorPage(slug) {
+  document.getElementById('view-order').innerHTML = skeleton('<div class="skel skel-card"></div><div class="skel skel-card"></div><div class="skel skel-card"></div>');
+  showView('order');
   api('getVendorPage', { slug: slug }).then(function (j) {
     state.data = j;
     state.vendorSlug = slug;
     state.clockOffset = Date.parse(j.server_now) - Date.now();
-    state.packId = null; state.dishes = {}; state.extras = {}; state.form = {};
+    state.packId = null; state.dishes = {}; state.extras = {}; state.extraQty = {}; state.form = {}; state.zoneMsg = ''; state.zone = null;
     var first = j.packs[0];
     if (first) { state.packId = first.id; }
     if (selPack() && selPack().dish_count === 7) {
@@ -2292,9 +2555,8 @@ function loadVendorPage(slug) {
     renderOrder();
     if (!state.ticking) { state.ticking = true; setInterval(tick, 1000); }
     tick();
-    showTab('order');
+    showView('order');
   }).catch(function () {
-    // Unknown or deactivated vendor: fall back to the directory.
     state.dirNotice = 'That vendor is not available right now.';
     loadDirectory();
   });
@@ -2310,38 +2572,67 @@ function backToDirectory() {
   loadDirectory();
   window.scrollTo(0, 0);
 }
-window.addEventListener('popstate', function () { load(); });
+function curries() { return (state.data ? state.data.dishes : []).filter(function (d) { return d.category === 'curry'; }); }
+function extras() { return (state.data ? state.data.dishes : []).filter(function (d) { return d.category === 'extra'; }); }
+function selPack() { return (state.data ? state.data.packs : []).find(function (p) { return p.id === state.packId; }) || null; }
+function pickedCount() { return Object.keys(state.dishes).length; }
+function orderTotal() { var p = selPack(); return p ? p.price_cents : 0; }
+function deadlineUrgency(ms) {
+  if (ms <= 0) return 'closed';
+  if (ms < 3600000) return 'urgent';
+  if (ms < 10800000) return 'soon';
+  return 'ok';
+}
+
+// ---------- Directory (home) ----------
 function renderHome() {
   var dir = state.directory;
   var h = '';
-  if (state.dirNotice) { h += '<div class="notice show">' + esc(state.dirNotice) + '</div>'; state.dirNotice = ''; }
-  h += '<div class="card"><h2>This week\\'s specials</h2><p class="muted">Home food from Sri Lankan vendors in BC, Canada. Tap a vendor to see their menu and order.</p></div>';
+  if (state.dirNotice) {
+    h += '<div class="notice show" role="status">' + esc(state.dirNotice) + ' <button class="linkbtn" onclick="this.parentElement.remove()">Dismiss</button></div>';
+    state.dirNotice = '';
+  }
+  h += '<h2 class="page-h2">This week\u2019s specials</h2><p class="page-sub">Order home-cooked Sri Lankan food from BC vendors.</p>';
   if (!dir || !dir.vendors.length) {
-    h += '<div class="card"><p class="muted">No vendors yet.</p></div>';
+    h += '<div class="card"><p class="muted">No vendors yet.</p><p><a href="/vendor">Are you a vendor? Sign in</a></p></div>';
     document.getElementById('view-home').innerHTML = h;
     return;
   }
-  dir.vendors.forEach(function (v) {
-    h += '<div class="vcard" onclick="openVendor(\\'' + v.slug + '\\')">';
+  var now = Date.now();
+  var vs = dir.vendors.slice();
+  vs.sort(function (a, b) {
+    var ao = a.menu && a.menu.ordering_open && !a.ordering_paused ? 0 : 1;
+    var bo = b.menu && b.menu.ordering_open && !b.ordering_paused ? 0 : 1;
+    return ao - bo;
+  });
+  h += '<div class="vgrid">';
+  vs.forEach(function (v) {
+    h += '<a class="vcard" href="/?vendor=' + encodeURIComponent(v.slug) + '" onclick="openVendor(\\'' + v.slug + '\\');return false">';
     if (v.logo_b64) h += '<img class="vlogo" src="' + v.logo_b64 + '" alt="">';
-    else h += '<div class="vlogo vlogo-ph">' + esc(v.name.charAt(0)) + '</div>';
+    else h += '<div class="vlogo vlogo-ph" aria-hidden="true">' + esc(v.name.charAt(0)) + '</div>';
     h += '<div class="vinfo"><div class="vname">' + esc(v.name) + '</div>'
       + '<div class="vsub">' + esc(v.tagline || '') + '</div>';
     if (v.menu) {
       h += '<div class="vdeal">' + esc(v.menu.label) + ' · ' + esc(fmtDate(v.menu.menu_date)) + '</div>'
-        + '<div class="vpacks">' + v.menu.packs.map(function (p) { return esc(p.name) + ' ' + money(p.price_cents); }).join(' · ') + '</div>'
-        + (v.ordering_paused
-          ? '<div class="vdead">Ordering paused</div>'
-          : v.menu.ordering_open
-            ? '<div class="vdead">Order by ' + esc(new Date(v.menu.deadline_at).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })) + '</div>'
-            : '<div class="vdead">Orders closed for this week</div>');
+        + '<div class="vpacks">' + v.menu.packs.map(function (p) { return '<span class="price-chip">' + esc(p.name.replace(' Pack', '')) + ' ' + money(p.price_cents) + '</span>'; }).join(' ') + '</div>';
+      if (v.ordering_paused) h += '<div class="vdead pill-grey">Ordering paused</div>';
+      else if (v.menu.ordering_open) {
+        var ms = Date.parse(v.menu.deadline_at) - now;
+        var urg = deadlineUrgency(ms);
+        var mins = Math.max(0, Math.floor(ms / 60000));
+        var left = mins >= 60 ? Math.floor(mins / 60) + ' h ' + (mins % 60) + ' min left' : mins + ' min left';
+        h += '<div class="vdead ' + (urg === 'urgent' ? 'urgent' : urg === 'soon' ? 'soon' : '') + '">Order by ' + esc(fmtDeadline(v.menu.deadline_at)) + ' · ' + left + '</div>';
+      } else h += '<div class="vdead pill-grey">Orders closed</div>';
     } else {
-      h += '<div class="vsub">No menu this week yet.</div>';
+      h += '<div class="vsub"><span class="pill-grey">No menu this week</span></div>';
     }
-    h += '</div></div>';
+    h += '<span class="vchev" aria-hidden="true">\u203a</span></div></a>';
   });
+  h += '</div>';
   document.getElementById('view-home').innerHTML = h;
 }
+
+// ---------- Customer ordering page ----------
 function tick() {
   var el = document.getElementById('countdown');
   if (!el || !state.data || !state.data.menu) return;
@@ -2349,104 +2640,202 @@ function tick() {
   var ms = Date.parse(state.data.menu.deadline_at) - now;
   if (ms <= 0) { el.textContent = 'Orders are closed for this week.'; return; }
   var s = Math.floor(ms / 1000);
-  var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
-  el.textContent = 'Order in the next ' + h + 'h ' + (m < 10 ? '0' : '') + m + 'm ' + (ss < 10 ? '0' : '') + ss + 's';
+  var mins = Math.floor(s / 60);
+  var label;
+  if (ms < 300000) label = 'Closes in ' + Math.floor(s / 60) + ' min ' + (s % 60) + ' s';
+  else if (mins < 60) label = 'Closes in ' + mins + ' min';
+  else label = 'Closes in ' + Math.floor(mins / 60) + ' h ' + (mins % 60) + ' min';
+  el.textContent = label + ' · ' + fmtDeadline(state.data.menu.deadline_at);
+  var dl = document.getElementById('countdown-line');
+  if (dl) {
+    var urg = deadlineUrgency(ms);
+    dl.className = 'countdown-line ' + (urg === 'urgent' ? 'urgent' : urg === 'soon' ? 'soon' : '');
+  }
+}
+function packSummaryText() {
+  var pack = selPack();
+  if (!pack) return 'Choose a pack';
+  if (pack.dish_count === 7) return 'All 7 curries · ' + money(pack.price_cents);
+  var n = pickedCount();
+  if (n < pack.dish_count) return 'Pick ' + (pack.dish_count - n) + ' more curries';
+  return pack.dish_count + ' of ' + pack.dish_count + ' curries · ' + money(pack.price_cents);
+}
+function updateOrderBar() {
+  var bar = document.getElementById('order-bar');
+  if (!bar || !state.data) return;
+  var pack = selPack();
+  var valid = validationErrors().length === 0;
+  var left = document.getElementById('bar-left');
+  var btn = document.getElementById('bar-place');
+  if (left) left.textContent = packSummaryText();
+  if (btn) {
+    btn.textContent = 'Place order · ' + money(orderTotal());
+    btn.disabled = !valid || !state.data.ordering_open;
+  }
+  var sum = document.getElementById('order-summary-body');
+  if (sum) sum.innerHTML = summaryHtml();
+  var pc = document.getElementById('pick-count');
+  if (pc && pack) pc.textContent = 'Pick ' + pack.dish_count + ' curries · ' + pickedCount() + ' of ' + pack.dish_count;
+  var prog = document.getElementById('pick-progress');
+  if (prog && pack) { prog.style.width = Math.round(100 * pickedCount() / pack.dish_count) + '%'; }
+}
+function summaryHtml() {
+  var pack = selPack();
+  if (!pack) return '<p class="muted">Choose a pack to see your order.</p>';
+  var h = '<div class="sum-row"><span>Pack</span><b>' + esc(pack.name) + '</b></div>';
+  var names = curries().filter(function (c) { return state.dishes[c.id]; }).map(function (c) { return esc(c.name); });
+  h += '<div class="sum-row"><span>Curries</span><b>' + (pack.dish_count === 7 ? 'All 7 included' : (names.length ? names.join(', ') : 'None picked yet')) + '</b></div>';
+  var ex = extras().filter(function (x) { return state.extras[x.id]; });
+  if (ex.length) h += '<div class="sum-row"><span>Extras</span><b>' + ex.map(function (x) { return esc(x.name) + ' (ask vendor)'; }).join(', ') + '</b></div>';
+  h += '<div class="sum-row"><span>' + (state.fulfilment === 'pickup' ? 'Pickup' : 'Delivery') + '</span><b>' + (state.fulfilment === 'pickup' ? 'Collect from vendor' : 'To your address') + '</b></div>';
+  h += '<div class="sum-row"><span>Payment</span><b>' + (state.payMethod === 'cash' ? 'Cash' : 'E-transfer') + '</b></div>';
+  h += '<div class="sum-total"><span>Total</span><b>' + money(orderTotal()) + '</b></div>';
+  return h;
 }
 function renderOrder() {
-  // Keep anything already typed if the view re-renders (e.g. after
-  // picking a dish or switching delivery/pickup).
   var f = state.form;
   ['cname', 'cphone', 'caddr', 'cnotes', 'postal'].forEach(function (id) { var el = document.getElementById(id); if (el) f[id] = el.value; });
+  var scrollY = window.scrollY;
+  var activeId = document.activeElement && document.activeElement.id;
   var d = state.data, v = d.vendor, m = d.menu;
   var h = '';
-  h += '<button class="btn small ghost" onclick="backToDirectory()">← All vendors</button>';
-  h += '<div class="card"><div class="vhead">';
-  if (v.logo_b64) h += '<img class="vlogo" src="' + v.logo_b64 + '" alt="">';
-  else h += '<div class="vlogo vlogo-ph">' + esc(v.name.charAt(0)) + '</div>';
-  h += '<div><h2 style="margin:0">' + esc(v.name) + '</h2><div class="vsub">' + esc(v.tagline || '') + '</div>'
-    + (v.phone ? '<div class="vsub">Order by phone: <a href="tel:' + esc(v.phone.replace(/[^0-9+]/g, '')) + '">' + esc(v.phone) + '</a></div>' : '')
+  h += '<a class="backlink" href="/" onclick="backToDirectory();return false">\u2039 All vendors</a>';
+  h += '<div class="card vhead-card"><div class="vhead">';
+  if (v.logo_b64) h += '<img class="vlogo vlogo-lg" src="' + v.logo_b64 + '" alt="">';
+  else h += '<div class="vlogo vlogo-lg vlogo-ph" aria-hidden="true">' + esc(v.name.charAt(0)) + '</div>';
+  h += '<div class="vhead-info"><h1>' + esc(v.name) + '</h1><div class="vsub">' + esc(v.tagline || '') + '</div>'
+    + (v.phone ? '<div class="vcontact"><a class="btn small ghost" href="tel:' + esc(v.phone.replace(/[^0-9+]/g, '')) + '">Call</a> <a class="btn small ghost" href="https://wa.me/' + esc(v.phone.replace(/[^0-9+]/g, '').replace(/^\\+/, '')) + '">WhatsApp</a></div>' : '')
     + '</div></div></div>';
-  // The default flyer is Ambula's; other vendors show their own menu
-  // photo or no hero at all.
   var heroSrc = (m && m.image_b64) ? m.image_b64 : (v.slug === 'ambula' ? '/flyer.jpg' : null);
-  if (heroSrc) h += '<div class="hero"><img src="' + heroSrc + '" alt="' + esc(v.name) + ' menu flyer"></div>';
   if (!m) {
-    h += '<div class="card"><h2>No menu this week</h2><p class="muted">' + esc(v.name) + ' has not published this week\\'s menu yet. Check back soon.</p></div>';
+    h += '<div class="card"><h2>No menu this week</h2><p class="muted">' + esc(v.name) + ' has not published this week\u2019s menu yet. Check back soon.</p></div>';
     document.getElementById('view-order').innerHTML = h;
+    document.getElementById('order-bar').style.display = 'none';
+    window.scrollTo(0, scrollY);
     return;
   }
   var closed = !d.ordering_open;
-  h += '<div class="card"><h2>' + esc(m.label) + ' — ' + esc(fmtDate(m.menu_date)) + '</h2>'
-    + '<p class="muted">' + esc(v.delivery_area) + '</p></div>';
-  h += '<div class="deadline' + (closed ? ' closed' : '') + '">'
-    + (closed
-      ? '<div class="big">Orders are closed for this week</div><div class="muted">Next week\\'s menu will be published soon.</div>'
-      : '<div class="muted">Order before ' + esc(new Date(m.deadline_at).toLocaleString(undefined, { weekday: 'short', hour: 'numeric', minute: '2-digit' })) + '</div><div class="big" id="countdown"></div>')
-    + '</div>';
-  h += '<div class="card"><h2>1. Choose your pack</h2>';
-  d.packs.forEach(function (p) {
-    h += '<div class="pack' + (state.packId === p.id ? ' sel' : '') + '" onclick="selectPack(' + p.id + ')">'
-      + '<div class="name">' + esc(p.name) + '</div>'
-      + '<div class="price">' + money(p.price_cents) + '</div>'
-      + '<div class="free">' + esc(p.freebies) + '</div></div>';
-  });
-  h += '</div>';
-  var pack = selPack();
-  h += '<div class="card"><h2>2. Pick your curries</h2>';
-  if (pack) {
-    h += '<p class="muted" id="pick-count">' + pickedCount() + ' of ' + pack.dish_count + ' picked</p>';
+  var area = v.delivery_area || '';
+  if (area && '.!?'.indexOf(area.charAt(area.length - 1)) < 0) area += '.';
+  h += '<div class="card deal-card"><h2>' + esc(m.label) + ' — ' + esc(fmtDate(m.menu_date)) + '</h2>'
+    + '<p class="deal-line">' + esc(area) + '</p>'
+    + '<p class="countdown-line" id="countdown-line"><span id="countdown" aria-live="off"></span></p></div>';
+  if (heroSrc) {
+    h += '<button type="button" class="flyer-thumb" onclick="openFlyer()"><img src="' + heroSrc + '" alt="' + esc(v.name) + ' menu flyer" width="800" height="800" loading="eager" fetchpriority="high"><span>See menu flyer</span></button>';
   }
-  curries().forEach(function (c) {
-    var dis = closed || (pack && pack.dish_count === 7);
-    var sel = !!state.dishes[c.id];
-    h += '<div class="dish' + (sel ? ' sel' : '') + (dis ? ' dis' : '') + '" onclick="toggleDish(' + c.id + ')">'
-      + '<input type="checkbox" ' + (sel ? 'checked' : '') + (dis ? ' disabled' : '') + '>'
-      + '<div><div class="nm">' + esc(c.name) + (c.is_halal ? '<span class="badge">HALAL</span>' : '') + '</div>'
-      + (c.detail ? '<div class="dt">' + esc(c.detail) + '</div>' : '') + '</div></div>';
+  if (closed) {
+    h += '<div class="notice show" role="status">Orders are closed for this week — next menu soon. ' + (v.phone ? '<a href="https://wa.me/' + esc(v.phone.replace(/[^0-9+]/g, '').replace(/^\\+/, '')) + '">Message ' + esc(v.name) + ' on WhatsApp</a>' : '') + '</div>';
+  } else if (d.vendor.ordering_paused) {
+    h += '<div class="notice show" role="status">Ordering is paused right now — check back soon.</div>';
+  }
+  h += '<div class="steps-progress" aria-hidden="true"><span>Pack</span><span>\u203a</span><span>Curries</span><span>\u203a</span><span>Extras</span><span>\u203a</span><span>Delivery</span><span>\u203a</span><span>Details</span></div>';
+  h += '<div class="order-cols"><div class="order-left">';
+  // Step 1: packs as radio-cards
+  h += '<section class="card" aria-labelledby="step1"><h2 id="step1">1 · Choose your pack</h2><div role="radiogroup" aria-label="Choose your pack">';
+  d.packs.forEach(function (p) {
+    var best = d.packs.length > 1 && p.price_cents / p.dish_count === Math.min.apply(null, d.packs.map(function (x) { return x.price_cents / x.dish_count; }));
+    h += '<label class="pack' + (state.packId === p.id ? ' sel' : '') + '"><input type="radio" name="pack" value="' + p.id + '"' + (state.packId === p.id ? ' checked' : '') + ' onchange="selectPack(' + p.id + ')">'
+      + '<span class="pack-check" aria-hidden="true">\u2713</span>'
+      + '<span class="pack-main"><span class="name">' + esc(p.name) + (best ? ' <span class="badge">Best value</span>' : '') + '</span>'
+      + '<span class="free">' + esc(p.freebies || '') + '</span></span>'
+      + '<span class="price">' + money(p.price_cents) + '</span></label>';
   });
-  h += '<div class="notice" id="pick-notice"></div></div>';
-  h += '<div class="card"><h2>3. Extras <span class="muted">(optional)</span></h2>';
+  h += '</div><p class="err" id="err-pack" role="alert"></p></section>';
+  // Step 2: curries
+  var pack = selPack();
+  h += '<section class="card" aria-labelledby="step2"><h2 id="step2">2 · Pick your curries</h2>';
+  if (pack) {
+    if (pack.dish_count === 7) {
+      h += '<p class="muted">All 7 curries included</p><ul class="all7-list">' + curries().map(function (c) { return '<li>' + esc(c.name) + (c.is_halal ? ' <span class="badge">Halal</span>' : '') + '</li>'; }).join('') + '</ul>';
+    } else {
+      h += '<p class="muted" id="pick-count">Pick ' + pack.dish_count + ' curries · ' + pickedCount() + ' of ' + pack.dish_count + '</p>'
+        + '<div class="progress" aria-hidden="true"><div class="progress-fill" id="pick-progress" style="width:' + Math.round(100 * pickedCount() / pack.dish_count) + '%"></div></div>';
+      curries().forEach(function (c) {
+        var sel = !!state.dishes[c.id];
+        var dis = closed || (!sel && pickedCount() >= pack.dish_count);
+        var detail = c.detail && !(c.is_halal && c.detail.toLowerCase() === 'halal') ? c.detail : '';
+        h += '<label class="dish' + (sel ? ' sel' : '') + (dis ? ' dis' : '') + '"><input type="checkbox"' + (sel ? ' checked' : '') + (dis ? ' disabled' : '') + ' onchange="toggleDish(' + c.id + ')">'
+          + '<span class="dish-box" aria-hidden="true"></span>'
+          + '<span class="dish-main"><span class="nm">' + esc(c.name) + '</span>' + (c.is_halal ? '<span class="badge">Halal</span>' : '')
+          + (detail ? '<span class="dt">' + esc(detail) + '</span>' : '') + '</span></label>';
+      });
+      h += '<p class="muted">' + (pickedCount() >= pack.dish_count ? '5 of 5 picked — untick one to choose another.' : 'Untick one to choose another once you have picked ' + pack.dish_count + '.') + '</p>';
+    }
+  }
+  h += '<p class="err" id="err-curries" role="alert"></p></section>';
+  // Step 3: extras
+  h += '<section class="card" aria-labelledby="step3"><h2 id="step3">3 · Extras <span class="muted">(optional)</span></h2>';
   extras().forEach(function (x) {
     var sel = !!state.extras[x.id];
-    h += '<div class="dish' + (sel ? ' sel' : '') + (closed ? ' dis' : '') + '" onclick="toggleExtra(' + x.id + ')">'
-      + '<input type="checkbox" ' + (sel ? 'checked' : '') + (closed ? ' disabled' : '') + '>'
-      + '<div><div class="nm">' + esc(x.name) + '</div>'
-      + '<div class="dt">Price on request — mention it in the notes</div></div></div>';
+    h += '<label class="dish' + (sel ? ' sel' : '') + (closed ? ' dis' : '') + '"><input type="checkbox"' + (sel ? ' checked' : '') + (closed ? ' disabled' : '') + ' onchange="toggleExtra(' + x.id + ')">'
+      + '<span class="dish-box" aria-hidden="true"></span>'
+      + '<span class="dish-main"><span class="nm">' + esc(x.name) + '</span><span class="dt">Ask ' + esc(v.name) + ' for the price</span></span></label>';
+    if (sel) h += '<label class="sub-label">Quantity / details<input type="text" id="extra-qty-' + x.id + '" placeholder="e.g. 2 packs, mild" value="' + esc(state.extraQty[x.id] || '') + '" onchange="state.extraQty[' + x.id + ']=this.value"></label>';
   });
-  h += '</div>';
-  h += '<div class="card"><h2>4. Delivery or pickup</h2>'
-    + '<div class="seg"><button type="button" class="' + (state.fulfilment === 'delivery' ? 'sel' : '') + '" onclick="setFulfilment(\\'delivery\\')">Delivery</button>'
-    + '<button type="button" class="' + (state.fulfilment === 'pickup' ? 'sel' : '') + '" onclick="setFulfilment(\\'pickup\\')">Pickup</button></div>';
+  h += '</section>';
+  // Step 4: delivery/pickup
+  h += '<section class="card" aria-labelledby="step4"><h2 id="step4">4 · Delivery or pickup</h2>'
+    + '<div class="seg" role="group" aria-label="Delivery or pickup"><button type="button" id="seg-delivery" class="' + (state.fulfilment === 'delivery' ? 'sel' : '') + '" onclick="setDeliveryMode(\\'delivery\\')" aria-pressed="' + (state.fulfilment === 'delivery') + '">Delivery</button>'
+    + '<button type="button" id="seg-pickup" class="' + (state.fulfilment === 'pickup' ? 'sel' : '') + '" onclick="setDeliveryMode(\\'pickup\\')" aria-pressed="' + (state.fulfilment === 'pickup') + '">Pickup</button></div>';
   if (state.fulfilment === 'pickup') {
     h += '<p class="muted">Pick up your order from ' + esc(v.name) + (v.delivery_center ? ' — ' + esc(v.delivery_center) : '') + '. No delivery address needed.</p>';
   } else {
-    h += '<label>Postal code<input type="text" id="postal" placeholder="e.g. V6B 1A1" maxlength="7" value="' + esc(f.postal || '') + '"></label>'
-      + '<button class="btn ghost" onclick="checkZone()">Check delivery</button>'
-      + '<div class="notice' + (state.zoneMsg ? ' show' : '') + '" id="zone-msg">' + esc(state.zoneMsg) + '</div>'
-      + '<p class="muted">' + (v.delivery_area ? esc(v.delivery_area) + ' ' : '') + 'The vendor confirms delivery with your order.</p>';
+    h += '<label for="postal">Postal code<input type="text" id="postal" placeholder="e.g. V6B 1A1" maxlength="7" autocapitalize="characters" autocomplete="postal-code" value="' + esc(f.postal || '') + '" onblur="checkZone()"></label>'
+      + '<p class="field-msg" id="zone-msg">' + esc(state.zoneMsg) + '</p>'
+      + '<p class="muted">' + esc(area) + ' The vendor confirms delivery with your order.</p>';
   }
-  h += '</div>';
-  h += '<div class="card"><h2>5. Your details</h2>'
-    + '<label>Name<input type="text" id="cname" autocomplete="name" value="' + esc(f.cname || '') + '"></label>'
-    + '<label>Phone<input type="tel" id="cphone" autocomplete="tel" value="' + esc(f.cphone || '') + '"></label>'
-    + (state.fulfilment === 'delivery' ? '<label>Delivery address<input type="text" id="caddr" autocomplete="street-address" placeholder="Street, unit, city" value="' + esc(f.caddr || '') + '"></label>' : '')
-    + '<label>Payment</label>'
-    + '<div class="seg"><button type="button" class="' + (state.payMethod === 'etransfer' ? 'sel' : '') + '" onclick="setPayMethod(\\'etransfer\\')">E-transfer</button>'
-    + '<button type="button" class="' + (state.payMethod === 'cash' ? 'sel' : '') + '" onclick="setPayMethod(\\'cash\\')">Cash</button></div>'
-    + '<p class="muted">' + (state.payMethod === 'cash' ? 'Pay in cash when your order is delivered or picked up.' : 'Pay by e-transfer after placing your order — the details are on the next screen.') + '</p>'
-    + '<label>Notes for the vendor (optional)<textarea id="cnotes" placeholder="e.g. no spicy, leave at the door">' + esc(f.cnotes || '') + '</textarea></label>'
-    + '<div class="notice" id="form-notice"></div>'
-    + '<button class="btn" id="place-btn" onclick="submitOrder()"' + (closed ? ' disabled' : '') + '>Place order</button>'
-    + '</div>';
+  h += '<p class="err" id="err-delivery" role="alert"></p></section>';
+  // Step 5: details
+  h += '<section class="card" aria-labelledby="step5"><h2 id="step5">5 · Your details</h2>'
+    + '<label for="cname">Name *<input type="text" id="cname" autocomplete="name" required oninput="updateOrderBar()" value="' + esc(f.cname || '') + '"></label><p class="err" id="err-name" role="alert"></p>'
+    + '<label for="cphone">Phone *<input type="tel" id="cphone" autocomplete="tel" inputmode="tel" required oninput="updateOrderBar()" value="' + esc(f.cphone || '') + '"></label><p class="err" id="err-phone" role="alert"></p>'
+    + (state.fulfilment === 'delivery' ? '<label for="caddr">Delivery address *<input type="text" id="caddr" autocomplete="street-address" placeholder="Street, unit, city" required oninput="updateOrderBar()" value="' + esc(f.caddr || '') + '"></label><p class="err" id="err-addr" role="alert"></p>' : '')
+    + '<fieldset class="pay-fieldset"><legend>Payment</legend><div role="radiogroup" aria-label="Payment method">'
+    + '<label class="pack' + (state.payMethod === 'etransfer' ? ' sel' : '') + '"><input type="radio" name="pay" value="etransfer"' + (state.payMethod === 'etransfer' ? ' checked' : '') + ' onchange="setPayMethod(\\'etransfer\\')"><span class="pack-check" aria-hidden="true">\u2713</span><span class="pack-main"><span class="name">E-transfer</span><span class="free" id="pay-helper-etransfer">Pay by e-transfer after placing your order — the details are on the next screen.</span></span></label>'
+    + '<label class="pack' + (state.payMethod === 'cash' ? ' sel' : '') + '"><input type="radio" name="pay" value="cash"' + (state.payMethod === 'cash' ? ' checked' : '') + ' onchange="setPayMethod(\\'cash\\')"><span class="pack-check" aria-hidden="true">\u2713</span><span class="pack-main"><span class="name">Cash</span><span class="free">Pay in cash when your order is delivered or picked up.</span></span></label>'
+    + '</div></fieldset>'
+    + '<label for="cnotes">Notes for the vendor (optional)<textarea id="cnotes" placeholder="e.g. no spicy, leave at the door">' + esc(f.cnotes || '') + '</textarea></label>'
+    + '<p class="muted">We\u2019ll only use this for your order.</p>'
+    + '<p class="err" id="form-error-summary" role="alert"></p>'
+    + '<button class="btn" id="place-btn" onclick="submitOrder()"' + (closed ? ' disabled' : '') + '>Place order · ' + money(orderTotal()) + '</button>'
+    + '</section>';
+  h += '</div><div class="order-right"><aside class="card summary-card" aria-label="Your order"><h2>Your order</h2><div id="order-summary-body">' + summaryHtml() + '</div>'
+    + '<button class="btn" id="place-btn-desktop" onclick="submitOrder()"' + (closed ? ' disabled' : '') + '>Place order · ' + money(orderTotal()) + '</button></aside></div></div>';
   document.getElementById('view-order').innerHTML = h;
+  var bar = document.getElementById('order-bar');
+  if (bar) { bar.style.display = ''; }
+  updateOrderBar();
+  tick();
+  window.scrollTo(0, scrollY);
+  if (activeId) { var ael = document.getElementById(activeId); if (ael) ael.focus(); }
 }
-function setFulfilment(f) { state.fulfilment = f; renderOrder(); }
-function setPayMethod(m) { state.payMethod = m; renderOrder(); }
+function openFlyer() {
+  var d = state.data;
+  if (!d) return;
+  var src = (d.menu && d.menu.image_b64) ? d.menu.image_b64 : (d.vendor.slug === 'ambula' ? '/flyer.jpg' : null);
+  if (!src) return;
+  openSheet('<button class="btn ghost" onclick="closeSheet()">Close</button><img src="' + src + '" alt="' + esc(d.vendor.name) + ' menu flyer" style="width:100%;height:auto;border-radius:12px;margin-top:12px">');
+}
+
+// ---------- Customer order interactions ----------
+function setDeliveryMode(mode) {
+  state.fulfilment = mode;
+  renderOrder();
+}
+function setPayMethod(m) {
+  state.payMethod = m;
+  document.querySelectorAll('input[name="pay"]').forEach(function (r) { r.checked = r.value === m; });
+  document.querySelectorAll('input[name="pay"]').forEach(function (r) {
+    var lab = r.closest('label');
+    if (lab) lab.classList.toggle('sel', r.checked);
+  });
+  updateOrderBar();
+}
 function note(id, msg) {
   var el = document.getElementById(id);
   if (!el) return;
   el.textContent = msg;
-  el.className = 'notice show';
+  el.classList.add('show');
 }
 function selectPack(id) {
   if (!state.data || !state.data.ordering_open) return;
@@ -2466,39 +2855,100 @@ function toggleDish(id) {
   if (state.dishes[id]) { delete state.dishes[id]; }
   else {
     if (pickedCount() >= pack.dish_count) {
-      note('pick-notice', 'The ' + pack.name + ' includes exactly ' + pack.dish_count + ' dishes — unpick one first.');
+      note('pick-notice', 'The ' + pack.name + ' includes exactly ' + pack.dish_count + ' dishes — untick one first.');
       return;
     }
     state.dishes[id] = true;
   }
-  renderOrder();
+  // Targeted update: row state + counters, no full re-render.
+  var input = document.querySelector('input[type="checkbox"][onchange="toggleDish(' + id + ')"]');
+  if (input) {
+    var lab = input.closest('label');
+    if (lab) lab.classList.toggle('sel', !!state.dishes[id]);
+  }
+  var dis = pickedCount() >= pack.dish_count;
+  curries().forEach(function (c) {
+    var inp = document.querySelector('input[type="checkbox"][onchange="toggleDish(' + c.id + ')"]');
+    if (!inp) return;
+    var l = inp.closest('label');
+    if (!state.dishes[c.id]) {
+      inp.disabled = dis;
+      if (l) l.classList.toggle('dis', dis);
+    }
+  });
+  clearErr('err-curries');
+  updateOrderBar();
 }
 function toggleExtra(id) {
   if (!state.data || !state.data.ordering_open) return;
-  if (state.extras[id]) delete state.extras[id]; else state.extras[id] = true;
+  if (state.extras[id]) { delete state.extras[id]; delete state.extraQty[id]; } else { state.extras[id] = true; }
   renderOrder();
 }
+function formatPostal(raw) {
+  var s = (raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (s.length > 3) s = s.slice(0, 3) + ' ' + s.slice(3, 6);
+  return s;
+}
 function checkZone() {
-  var pc = (document.getElementById('postal').value || '').replace(/\\s+/g, '').toUpperCase();
-  state.postal = pc;
+  var el = document.getElementById('postal');
+  if (!el) return;
+  var pc = formatPostal(el.value);
+  el.value = pc;
   state.form.postal = pc;
-  if (!pc) { state.zoneMsg = 'Enter your postal code to check.'; note('zone-msg', state.zoneMsg); return; }
-  if (/^V/i.test(pc)) {
+  var msg = document.getElementById('zone-msg');
+  var area = state.data && state.data.vendor ? state.data.vendor.delivery_area : '';
+  if (!pc) { state.zoneMsg = 'Enter your postal code to check.'; if (msg) msg.textContent = state.zoneMsg; return; }
+  if (pc.charAt(0) === 'V') {
     state.zone = 1;
-    var area = state.data && state.data.vendor ? state.data.vendor.delivery_area : '';
-    state.zoneMsg = 'You are in the Lower Mainland' + (area ? ' — ' + area : '') + '. The vendor will confirm delivery with your order.';
-    note('zone-msg', state.zoneMsg);
+    state.zoneMsg = 'Looks like it\u2019s in the Lower Mainland' + (area ? ' — ' + area : '') + '. The vendor will confirm delivery with your order.';
   } else {
     state.zone = 0;
-    state.zoneMsg = 'That postal code is outside our usual delivery area. You can still place the order and the vendor will let you know about delivery.';
-    note('zone-msg', state.zoneMsg);
+    state.zoneMsg = 'This address is outside ' + (state.data.vendor.name || 'the vendor') + '\u2019s usual area — you can still order and they\u2019ll confirm delivery.';
   }
+  if (msg) msg.textContent = state.zoneMsg;
+}
+function setErr(id, msg, focusEl) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  el.textContent = msg || '';
+  if (focusEl) focusEl.setAttribute('aria-invalid', msg ? 'true' : 'false');
+}
+function clearErr(id) { setErr(id, ''); }
+function validationErrors() {
+  var errs = [];
+  var pack = selPack();
+  if (!pack) errs.push({ id: 'err-pack', msg: 'Choose a pack first.', focus: null });
+  else if (pickedCount() !== pack.dish_count) errs.push({ id: 'err-curries', msg: 'Pick exactly ' + pack.dish_count + ' curries for the ' + pack.name + '.', focus: null });
+  var name = document.getElementById('cname');
+  var phone = document.getElementById('cphone');
+  if (!name || !name.value.trim()) errs.push({ id: 'err-name', msg: 'Enter your name.', focus: name });
+  if (!phone || !phone.value.trim()) errs.push({ id: 'err-phone', msg: 'Enter your phone number.', focus: phone });
+  if (state.fulfilment === 'delivery') {
+    var addr = document.getElementById('caddr');
+    if (!addr || !addr.value.trim()) errs.push({ id: 'err-addr', msg: 'Enter your delivery address.', focus: addr });
+  }
+  return errs;
 }
 function submitOrder() {
   if (!state.data || !state.data.ordering_open) return;
+  ['err-pack', 'err-curries', 'err-name', 'err-phone', 'err-addr', 'err-delivery'].forEach(function (id) { clearErr(id); });
+  var errs = validationErrors();
+  var summary = document.getElementById('form-error-summary');
+  if (errs.length) {
+    if (summary) summary.textContent = errs.length + (errs.length === 1 ? ' thing to fix' : ' things to fix') + ' — see above.';
+    errs.forEach(function (e) { setErr(e.id, e.msg, e.focus); });
+    var first = errs[0];
+    var el = document.getElementById(first.id);
+    if (el) {
+      el.scrollIntoView({ block: 'center' });
+      var target = first.focus || el;
+      if (target && target.focus) target.focus({ preventScroll: true });
+    }
+    updateOrderBar();
+    return;
+  }
+  if (summary) summary.textContent = '';
   var pack = selPack();
-  if (!pack) { note('form-notice', 'Choose a pack first.'); return; }
-  if (pickedCount() !== pack.dish_count) { note('form-notice', 'Pick exactly ' + pack.dish_count + ' curries for the ' + pack.name + '.'); return; }
   var name = document.getElementById('cname').value.trim();
   var phone = document.getElementById('cphone').value.trim();
   var addrEl = document.getElementById('caddr');
@@ -2506,10 +2956,14 @@ function submitOrder() {
   var notes = document.getElementById('cnotes').value.trim();
   var postalEl = document.getElementById('postal');
   var postal = postalEl ? postalEl.value.trim() : '';
-  if (!name || !phone) { note('form-notice', 'Please fill in your name and phone.'); return; }
-  if (state.fulfilment === 'delivery' && !addr) { note('form-notice', 'Please fill in your delivery address.'); return; }
+  var extraNotes = Object.keys(state.extraQty).map(function (id) {
+    var x = extras().find(function (e) { return String(e.id) === String(id); });
+    return x ? x.name + ': ' + state.extraQty[id] : '';
+  }).filter(function (s) { return s; }).join('; ');
+  if (extraNotes) notes = (notes ? notes + ' | ' : '') + 'Extras: ' + extraNotes;
   var btn = document.getElementById('place-btn');
-  btn.disabled = true; btn.textContent = 'Placing order…';
+  var btn2 = document.getElementById('place-btn-desktop');
+  [btn, btn2].forEach(function (b) { if (b) { b.disabled = true; b.textContent = 'Placing order…'; } });
   api('placeOrder', {
     slug: state.vendorSlug, menu_id: state.data.menu.id, pack_id: pack.id,
     dish_ids: Object.keys(state.dishes).map(function (x) { return parseInt(x, 10); }),
@@ -2520,34 +2974,59 @@ function submitOrder() {
     showConfirmation(j);
   }).catch(function (e) {
     note('form-notice', e.message);
-    btn.disabled = false; btn.textContent = 'Place order';
+    if (summary) summary.textContent = e.message;
+    [btn, btn2].forEach(function (b) { if (b) { b.disabled = false; b.textContent = 'Place order · ' + money(orderTotal()); } });
+    updateOrderBar();
   });
 }
 function showConfirmation(j) {
   var o = j.order;
-  var h = '<div class="card"><h2>Order placed!</h2>'
-    + '<p style="font-size:26px;font-weight:800;margin:6px 0">' + esc(o.order_number) + '</p>'
+  var v = state.data.vendor;
+  var h = '<div class="card confirm-card"><div class="success-icon" aria-hidden="true">\u2713</div><h1>Order placed!</h1>'
+    + '<p class="order-num">' + esc(o.order_number) + '</p>'
     + '<p><b>' + esc(o.pack_name) + '</b> — ' + money(o.total_cents) + '</p>'
     + '<p class="muted">' + o.dishes.map(function (d) { return esc(d.name); }).join(', ') + '</p>'
-    + '<p class="muted">For ' + esc(o.customer_name) + ' — ' + (o.fulfilment === 'pickup' ? 'Pickup from ' + esc(state.data.vendor.name) : esc(o.address)) + '</p></div>';
+    + '<p class="muted">For ' + esc(o.customer_name) + ' — ' + (o.fulfilment === 'pickup' ? 'Pickup from ' + esc(v.name) : esc(o.address)) + '</p></div>';
   if (o.payment_method === 'cash') {
-    h += '<div class="etransfer"><h2 style="margin:0 0 6px">Pay in cash</h2>'
+    h += '<div class="etransfer"><h2>Pay in cash</h2>'
       + '<p>Amount: <b>' + money(o.total_cents) + '</b></p>'
       + '<p class="muted">Please pay in cash ' + (o.fulfilment === 'pickup' ? 'when you pick up your order.' : 'when your order is delivered.') + '</p></div>';
   } else {
-    h += '<div class="etransfer"><h2 style="margin:0 0 6px">Pay by e-transfer</h2>'
+    h += '<div class="etransfer"><h2>Pay by e-transfer</h2>'
       + '<div class="email">' + esc(j.etransfer_email) + '</div>'
-      + '<p>Amount: <b>' + money(o.total_cents) + '</b><br>Message: <b>' + esc(o.order_number) + '</b></p>'
-      + '<p class="muted">' + esc(j.payment_note) + '</p>'
-      + (j.etransfer_is_placeholder ? '<div class="placeholder-note">The vendor\\'s e-transfer email is a placeholder until they share the real one — your order is still recorded.</div>' : '')
-      + '</div>';
+      + '<button class="btn small" onclick="copyText(\\'' + esc(j.etransfer_email) + '\\', \\'E-transfer email copied\\')">Copy email</button>'
+      + '<p>Amount: <b>' + money(o.total_cents) + '</b> <button class="btn small" onclick="copyText(\\'' + money(o.total_cents) + '\\', \\'Amount copied\\')">Copy</button><br>Message: <b>' + esc(o.order_number) + '</b> <button class="btn small" onclick="copyText(\\'' + esc(o.order_number) + '\\', \\'Order number copied\\')">Copy</button></p>'
+      + '<ol class="pay-steps"><li>Open your bank app</li><li>Send ' + money(o.total_cents) + ' to ' + esc(j.etransfer_email) + '</li><li>Put ' + esc(o.order_number) + ' in the message</li></ol>'
+      + '<p class="muted">' + esc(j.payment_note) + '</p></div>';
   }
-  h += '<button class="btn ghost" onclick="location.reload()">Place another order</button>';
+  h += '<div class="card"><h2>Contact ' + esc(v.name) + '</h2>'
+    + (v.phone ? '<p><a class="btn small ghost" href="tel:' + esc(v.phone.replace(/[^0-9+]/g, '')) + '">Call ' + esc(v.phone) + '</a> <a class="btn small ghost" href="https://wa.me/' + esc(v.phone.replace(/[^0-9+]/g, '').replace(/^\\+/, '')) + '">WhatsApp</a></p>' : '')
+    + '<button class="btn" onclick="copyText(\\'Order ' + esc(o.order_number) + ' — ' + esc(o.pack_name) + ' ' + money(o.total_cents) + ' from ' + esc(v.name) + '\\', \\'Order details copied\\')">Save / share my order</button>'
+    + '<button class="btn ghost" onclick="openVendor(\\'' + esc(v.slug) + '\\')">Back to ' + esc(v.name) + '</button></div>';
   document.getElementById('view-order').innerHTML = h;
+  document.getElementById('order-bar').style.display = 'none';
   window.scrollTo(0, 0);
+}
+
+// ---------- Vendor sign-in ----------
+function openVendorRoute(section) {
+  var valid = ['orders', 'menu', 'profile'];
+  if (valid.indexOf(section) < 0) section = 'orders';
+  state.vendorRoute = section;
+  state.vendorSection = section;
+  if (location.pathname !== '/vendor/' + section) history.pushState(null, '', '/vendor/' + section);
+  loadVendor();
+}
+function goVendorSection(section) {
+  state.vendorRoute = section;
+  state.vendorSection = section;
+  history.pushState(null, '', '/vendor/' + section);
+  renderVendor();
 }
 function loadVendor() {
   var el = document.getElementById('view-vendor');
+  el.innerHTML = skeleton('<div class="skel skel-card"></div><div class="skel skel-card"></div>');
+  showView('vendor');
   api('whoAmI', {}).then(function (j) {
     if (!j.vendor) { renderVendorLogin(''); return; }
     state.vendor = j.vendor;
@@ -2557,17 +3036,39 @@ function loadVendor() {
     ]).then(function (res) {
       state.orders = res[0].orders;
       state.data = res[1];
+      if (state.pollCount < 0) state.pollCount = state.orders.length;
+      startPolling();
       renderVendor();
     });
   }).catch(function (e) {
     if (e.status === 401) { renderVendorLogin(''); return; }
-    el.innerHTML = '<div class="card"><h2>Could not load orders</h2><p class="muted">' + esc(e.message) + '</p></div>';
+    el.innerHTML = '<div class="card"><h2>Could not load orders</h2><p class="muted">' + esc(e.message) + '</p><button class="btn" onclick="loadVendor()">Try again</button></div>';
   });
+}
+function refreshOrders() {
+  if (!state.vendor) return;
+  api('listOrders', { slug: state.vendor.slug }).then(function (j) {
+    var prev = state.orders.length;
+    state.orders = j.orders;
+    if (j.orders.length > prev) {
+      var n = j.orders.length - prev;
+      state.newCount += n;
+      document.title = '(' + state.newCount + ') Orders — Vendor portal';
+      toast(n + (n === 1 ? ' new order' : ' new orders'));
+    }
+    if (state.vendorSection === 'orders' && !state.detailId) renderVendor();
+    else if (state.detailId) renderVendor();
+  }).catch(function () {});
+}
+function startPolling() {
+  if (state.pollTimer) return;
+  state.pollTimer = setInterval(function () {
+    if (document.visibilityState === 'visible' && state.vendor) refreshOrders();
+  }, 30000);
 }
 function renderVendorLogin(msg) {
   var dir = state.directory;
   if (!dir) {
-    // The vendor picker needs the vendor list — load it once.
     api('getDirectory', {}).then(function (j) {
       state.directory = j;
       renderVendorLogin(msg);
@@ -2577,33 +3078,59 @@ function renderVendorLogin(msg) {
     return;
   }
   var emailOk = dir.email_signin_available;
-  var h = '<div class="card"><h2>Vendor sign-in</h2>';
+  var h = '<div class="vendor-portal-head"><div class="vp-title">Vendor portal</div><div class="vp-sub">Sri Lankan Food Ordering</div></div>';
+  h += '<div class="card login-card"><h1>Vendor sign-in</h1>';
   if (!state.loginVendor) {
+    var lastSlug = null;
+    try { lastSlug = localStorage.getItem('lastVendor'); } catch (e) {}
+    if (lastSlug) {
+      var found = null;
+      dir.vendors.forEach(function (v) { if (v.slug === lastSlug) found = v; });
+      if (found) { state.loginVendor = found; renderVendorLogin(msg); return; }
+    }
     h += '<p class="muted">Pick your business, then sign in with your PIN or an emailed link.</p>';
     if (!dir.vendors.length) h += '<p class="muted">No vendors yet.</p>';
     dir.vendors.forEach(function (v) {
-      h += '<div class="vcard" onclick="pickLoginVendor(\\'' + v.slug + '\\')">';
+      h += '<button type="button" class="vlogin-row" onclick="pickLoginVendor(\\'' + v.slug + '\\')">';
       if (v.logo_b64) h += '<img class="vlogo" src="' + v.logo_b64 + '" alt="">';
-      else h += '<div class="vlogo vlogo-ph">' + esc(v.name.charAt(0)) + '</div>';
-      h += '<div class="vinfo"><div class="vname">' + esc(v.name) + '</div><div class="vsub">' + esc(v.tagline || '') + '</div></div></div>';
+      else h += '<div class="vlogo vlogo-ph" aria-hidden="true">' + esc(v.name.charAt(0)) + '</div>';
+      h += '<span class="vinfo"><span class="vname">' + esc(v.name) + '</span><span class="vsub">' + esc(v.tagline || '') + '</span></span><span class="vchev" aria-hidden="true">\u203a</span></button>';
     });
     h += '</div>';
     document.getElementById('view-vendor').innerHTML = h;
+    showView('vendor');
     return;
   }
   var v = state.loginVendor;
-  h += '<p class="muted">Signing in as <b>' + esc(v.name) + '</b> — <a href="#" onclick="pickLoginVendor(null);return false">choose a different business</a></p>'
-    + '<label>6-digit PIN<input type="password" id="vpin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="••••••"></label>'
-    + '<div class="notice' + (msg ? ' show' : '') + '" id="vlogin-notice">' + esc(msg || '') + '</div>'
-    + '<button class="btn" onclick="doVendorLogin()">Sign in with PIN</button>'
-    + '<h3>Email sign-in</h3>'
-    + (emailOk && v.has_email
-      ? '<label>Your email<input type="text" id="vemail" inputmode="email" autocomplete="email" placeholder="you@example.com"></label>'
-        + '<button class="btn ghost" onclick="doMagicLink()">Email me a sign-in link</button>'
-        + '<p class="muted">The link works once and expires in 15 minutes.</p>'
-      : '<p class="muted">Email sign-in isn\\'t set up for this vendor yet — use your PIN.</p>')
-    + '</div>';
+  h += '<p class="muted">Signing in as <b>' + esc(v.name) + '</b> — <button type="button" class="linkbtn" onclick="pickLoginVendor(null)">choose a different business</button></p>'
+    + '<label for="vpin">6-digit PIN</label><div class="pin-row"><input type="password" id="vpin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="current-password" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022" oninput="onPinInput()"><button type="button" class="icon-btn" id="pin-eye" onclick="togglePinVisibility(\\'vpin\\', this)" aria-label="Show PIN">Show</button></div>'
+    + '<div class="notice' + (msg ? ' show' : '') + '" id="vlogin-notice" role="alert">' + esc(msg || '') + '</div>'
+    + '<button class="btn" id="vlogin-btn" onclick="doVendorLogin()">Sign in with PIN</button>';
+  if (emailOk && v.has_email) {
+    h += '<details class="email-disclosure"><summary>Use email link instead</summary>'
+      + '<label for="vemail">Your email</label><input type="email" id="vemail" inputmode="email" autocomplete="email" placeholder="you@example.com">'
+      + '<button class="btn ghost" onclick="doMagicLink()">Email me a sign-in link</button>'
+      + '<p class="muted">The link works once and expires in 15 minutes.</p></details>';
+  }
+  h += '</div>';
   document.getElementById('view-vendor').innerHTML = h;
+  showView('vendor');
+  var pinEl = document.getElementById('vpin');
+  if (pinEl) pinEl.focus();
+}
+function togglePinVisibility(id, btn) {
+  var el = document.getElementById(id);
+  if (!el) return;
+  var show = el.type === 'password';
+  el.type = show ? 'text' : 'password';
+  btn.textContent = show ? 'Hide' : 'Show';
+  btn.setAttribute('aria-label', show ? 'Hide PIN' : 'Show PIN');
+}
+function onPinInput() {
+  var el = document.getElementById('vpin');
+  if (!el) return;
+  el.value = el.value.replace(/[^0-9]/g, '').slice(0, 6);
+  if (el.value.length === 6) doVendorLogin();
 }
 function pickLoginVendor(slug) {
   if (!slug) { state.loginVendor = null; renderVendorLogin(''); return; }
@@ -2611,18 +3138,25 @@ function pickLoginVendor(slug) {
   (state.directory ? state.directory.vendors : []).forEach(function (v) { if (v.slug === slug) found = v; });
   if (!found) { renderVendorLogin(''); return; }
   state.loginVendor = found;
+  try { localStorage.setItem('lastVendor', slug); } catch (e) {}
   renderVendorLogin('');
 }
 function doVendorLogin() {
-  var pin = (document.getElementById('vpin').value || '').trim();
-  if (!/^\\d{6}$/.test(pin)) { note('vlogin-notice', 'Enter your 6-digit PIN.'); return; }
+  var pinEl = document.getElementById('vpin');
+  var pin = pinEl ? (pinEl.value || '').trim() : '';
+  if (pin.length !== 6) { note('vlogin-notice', 'Enter your 6-digit PIN.'); return; }
   var slug = state.loginVendor ? state.loginVendor.slug : null;
   if (!slug) { renderVendorLogin(''); return; }
+  var btn = document.getElementById('vlogin-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Signing in…'; }
   api('loginWithPin', { slug: slug, pin: pin }).then(function (j) {
     state.vendor = j.vendor;
     state.loginVendor = null;
     loadVendor();
-  }).catch(function (e) { note('vlogin-notice', e.message); });
+  }).catch(function (e) {
+    note('vlogin-notice', e.message);
+    if (btn) { btn.disabled = false; btn.textContent = 'Sign in with PIN'; }
+  });
 }
 function doMagicLink() {
   var email = (document.getElementById('vemail').value || '').trim();
@@ -2640,26 +3174,36 @@ function vendorSignedOut() {
   state.profile = null;
   state.profileLogo = undefined;
   state.profileNotice = '';
+  state.profileDirty = false;
   state.vendorSection = 'orders';
+  state.pollCount = -1;
+  state.newCount = 0;
+  document.title = 'Sri Lankan Food Ordering';
+  try { localStorage.removeItem('lastVendor'); } catch (e) {}
   renderVendorLogin('Signed out.');
 }
 function doChangePin() {
   var pin = (document.getElementById('newpin').value || '').trim();
-  if (!/^\\d{6}$/.test(pin)) { note('pin-notice', 'The PIN must be 6 digits.'); return; }
+  var pin2 = (document.getElementById('newpin2').value || '').trim();
+  if (pin.length !== 6) { note('pin-notice', 'The PIN must be 6 digits.'); return; }
+  if (pin !== pin2) { note('pin-notice', 'The two PINs do not match.'); return; }
   api('setVendorPin', { slug: state.vendor.slug, pin: pin }).then(function () {
     note('pin-notice', 'PIN updated.');
     document.getElementById('newpin').value = '';
+    document.getElementById('newpin2').value = '';
+    toast('PIN updated');
   }).catch(function (e) { note('pin-notice', e.message); });
 }
+
+// ---------- Vendor dashboard ----------
 var PAY_LABELS = { awaiting_payment: 'Awaiting payment', paid: 'Paid', refunded: 'Refunded', cancelled: 'Cancelled' };
-var FUL_LABELS = { received: 'Received', preparing: 'Preparing', ready: 'Ready', delivered: 'Delivered', picked_up: 'Picked up', cancelled: 'Cancelled' };
+var FUL_LABELS = { received: 'New', preparing: 'Preparing', ready: 'Ready', delivered: 'Delivered', picked_up: 'Picked up', cancelled: 'Cancelled' };
 function payOf(o) { return o.payment_status || 'awaiting_payment'; }
 function fulOf(o) { return o.fulfilment_status || 'received'; }
 function payLabel(o) { return PAY_LABELS[payOf(o)] || payOf(o); }
 function fulLabel(o) { return FUL_LABELS[fulOf(o)] || fulOf(o); }
-// Filter buckets for the orders lists: workflow groups, not raw statuses.
 var ORDER_FILTERS = [
-  { id: 'all', label: 'All' },
+  { id: 'needs_action', label: 'Needs action' },
   { id: 'to_pay', label: 'To pay' },
   { id: 'paid', label: 'Paid' },
   { id: 'preparing', label: 'Preparing' },
@@ -2668,7 +3212,7 @@ var ORDER_FILTERS = [
   { id: 'cancelled', label: 'Cancelled' }
 ];
 function orderInFilter(o, f) {
-  if (f === 'all') return true;
+  if (f === 'needs_action') return payOf(o) === 'awaiting_payment' || ['received', 'preparing', 'ready'].indexOf(fulOf(o)) >= 0;
   if (f === 'to_pay') return payOf(o) === 'awaiting_payment';
   if (f === 'paid') return payOf(o) === 'paid';
   if (f === 'preparing') return fulOf(o) === 'received' || fulOf(o) === 'preparing';
@@ -2677,67 +3221,150 @@ function orderInFilter(o, f) {
   if (f === 'cancelled') return payOf(o) === 'cancelled' || fulOf(o) === 'cancelled';
   return true;
 }
-// Per-track controls for an order card: one row for payment, one for
-// fulfilment. Buttons stop propagation so tapping them doesn't open
-// the detail view.
-function orderTrackButtons(o) {
-  var h = '<div class="track"><span class="tlab">Payment</span><span class="status st-' + payOf(o) + '">' + payLabel(o) + '</span>';
-  if (payOf(o) === 'awaiting_payment') h += '<button class="btn abtn" onclick="event.stopPropagation();setPayment(' + o.id + ', \\'paid\\')">Mark paid</button>';
-  if (payOf(o) === 'paid') h += '<button class="btn abtn ghost" onclick="event.stopPropagation();setPayment(' + o.id + ', \\'refunded\\')">Refund</button>';
-  h += '</div>';
-  h += '<div class="track"><span class="tlab">Order</span><span class="status st-' + fulOf(o) + '">' + fulLabel(o) + '</span>';
-  if (fulOf(o) === 'received') h += '<button class="btn abtn" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'preparing\\')">Start preparing</button>';
-  if (fulOf(o) === 'preparing') h += '<button class="btn abtn" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'ready\\')">Mark ready</button>';
-  if (fulOf(o) === 'ready') h += '<button class="btn abtn" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'delivered\\')">Mark delivered</button><button class="btn abtn" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'picked_up\\')">Mark picked up</button>';
-  if (fulOf(o) === 'received' || fulOf(o) === 'preparing' || fulOf(o) === 'ready') h += '<button class="btn abtn ghost" onclick="event.stopPropagation();setFulfilment(' + o.id + ', \\'cancelled\\')">Cancel order</button>';
-  h += '</div>';
-  return h;
+function visibleOrders() {
+  var list = state.orders.filter(function (o) { return orderInFilter(o, state.filter); });
+  return list.filter(function (o) {
+    if (!o.is_example) return true;
+    if (state.dismissedExample) return false;
+    var hasReal = state.orders.some(function (x) { return !x.is_example; });
+    return !hasReal;
+  });
 }
-// Readable order card, shared by the vendor and admin lists: clear
-// customer / order sections, a payment badge and a fulfilment badge,
-// and the per-track controls.
+function primaryAction(o) {
+  if (payOf(o) === 'awaiting_payment' && o.payment_method === 'etransfer') return { label: 'Mark paid', fn: 'setPayment', arg: 'paid' };
+  if (fulOf(o) === 'received') return { label: 'Start preparing', fn: 'setOrderFulfilment', arg: 'preparing' };
+  if (fulOf(o) === 'preparing') return { label: 'Mark ready', fn: 'setOrderFulfilment', arg: 'ready' };
+  if (fulOf(o) === 'ready') return { label: o.fulfilment === 'pickup' ? 'Mark picked up' : 'Mark delivered', fn: 'setOrderFulfilment', arg: o.fulfilment === 'pickup' ? 'picked_up' : 'delivered' };
+  return null;
+}
 function orderCardHtml(o, admin) {
-  var h = '<div class="order" onclick="' + (admin ? 'adminShowOrderDetail(' : 'showOrderDetail(') + o.id + ')">'
-    + '<div class="top"><span class="num">' + esc(o.order_number) + (o.is_example ? ' <span class="badge gold">EXAMPLE</span>' : '') + '</span>'
-    + '<span><span class="status st-' + payOf(o) + '">' + payLabel(o) + '</span> <span class="status st-' + fulOf(o) + '">' + fulLabel(o) + '</span></span></div>'
+  var pa = primaryAction(o);
+  var h = '<article class="order">'
+    + '<div class="order-head"><button type="button" class="order-num-btn" onclick="' + (admin ? 'adminShowOrderDetail(' : 'showOrderDetail(') + o.id + ')">' + esc(o.order_number) + (o.is_example ? ' <span class="badge gold">Example</span>' : '') + '</button>'
+    + '<span class="order-age">' + ageShort(o.created_at) + '</span></div>'
     + (admin && o.vendor_name ? '<div class="muted">' + esc(o.vendor_name) + '</div>' : '')
-    + '<div class="osec"><div class="olab">Customer</div><b>' + esc(o.customer_name) + '</b> · <a href="tel:' + esc(o.customer_phone.replace(/[^0-9+]/g, '')) + '" onclick="event.stopPropagation()">' + esc(o.customer_phone) + '</a>'
-    + '<div>' + (o.fulfilment === 'pickup' ? 'Pickup — customer collects' : esc(o.address) + (o.postal_code ? ' · ' + esc(o.postal_code) : '')) + '</div>'
-    + (o.notes ? '<div class="muted">Note: ' + esc(o.notes) + '</div>' : '') + '</div>'
-    + '<div class="osec"><div class="olab">Order</div><div>' + esc(o.pack_name) + ' — ' + money(o.total_cents) + ' · ' + (o.payment_method === 'cash' ? 'Cash' : 'E-transfer') + ' · ' + (o.fulfilment === 'pickup' ? 'Pickup' : 'Delivery') + '</div>'
-    + '<div class="muted">' + o.dishes.map(function (x) { return esc(x.name); }).join(', ') + '</div></div>'
-    + orderTrackButtons(o)
-    + '<div class="muted">' + esc(o.created_at) + ' · WhatsApp: ' + esc(waLabel(o.whatsapp_status)) + '</div>'
-    + '<div class="muted" style="margin-top:6px">Tap for full details</div></div>';
+    + '<div class="order-customer"><b>' + esc(o.customer_name) + '</b>'
+    + '<a class="icon-btn call-btn" href="tel:' + esc(o.customer_phone.replace(/[^0-9+]/g, '')) + '" aria-label="Call ' + esc(o.customer_name) + '" onclick="event.stopPropagation()">Call</a></div>'
+    + '<div class="order-line">' + (o.fulfilment === 'pickup' ? 'Pickup' : 'Delivery · ' + esc(o.address) + (o.postal_code ? ', ' + esc(o.postal_code) : '')) + '</div>'
+    + (o.notes ? '<div class="order-note"><b>Customer note</b> ' + esc(o.notes) + '</div>' : '')
+    + '<div class="order-line"><b>' + esc(o.pack_name) + '</b> · ' + money(o.total_cents) + ' · <span class="pay-chip">' + (o.payment_method === 'cash' ? 'Cash' : 'E-transfer') + '</span></div>'
+    + '<button type="button" class="curry-toggle" onclick="this.nextElementSibling.classList.toggle(\\'open\\');this.setAttribute(\\'aria-expanded\\', this.nextElementSibling.classList.contains(\\'open\\'))" aria-expanded="false">' + o.dishes.length + ' curries \u25be</button>'
+    + '<ul class="curry-list">' + o.dishes.map(function (x) { return '<li>' + esc(x.name) + '</li>'; }).join('') + '</ul>'
+    + '<div class="status-block"><div class="status-row"><span class="status-label">Payment</span><span class="status st-' + payOf(o) + '">' + payLabel(o) + '</span></div>'
+    + '<div class="status-row"><span class="status-label">Fulfilment</span><span class="status st-' + fulOf(o) + '">' + fulLabel(o) + '</span></div></div>'
+    + (o.whatsapp_status === 'failed' ? '<div class="wa-warn">WhatsApp notification failed to send. <button type="button" class="linkbtn" onclick="refreshOrders()">Retry</button></div>' : '');
+  if (pa) h += '<button class="btn" onclick="event.stopPropagation();' + pa.fn + '(' + o.id + ', \\'' + pa.arg + '\\')">' + pa.label + '</button>';
+  h += '<div class="order-actions"><button type="button" class="btn ghost small" onclick="' + (admin ? 'adminShowOrderDetail(' : 'showOrderDetail(') + o.id + ')">Details \u203a</button>'
+    + '<button type="button" class="btn ghost small" onclick="openOrderMore(' + o.id + ')">\u22ef More</button></div>';
+  if (o.is_example) h += '<button type="button" class="linkbtn" onclick="dismissExample()">Dismiss example</button>';
+  h += '</article>';
   return h;
 }
-function setVendorSection(s) { state.vendorSection = s; state.profileNotice = ''; renderVendor(); }
+function dismissExample() {
+  state.dismissedExample = true;
+  try { localStorage.setItem('dismissedExample', '1'); } catch (e) {}
+  renderVendor();
+}
+function openOrderMore(id) {
+  state.orderMoreId = id;
+  var o = null;
+  (state.adminDetail ? state.admin.orders : state.orders).forEach(function (x) { if (x.id === id) o = x; });
+  if (!o) return;
+  var h = '<h2 style="margin-top:0">' + esc(o.order_number) + '</h2>';
+  if (payOf(o) === 'paid') h += '<button class="btn ghost" onclick="closeSheet();askRefund(' + o.id + ')">Refund payment</button>';
+  if (fulOf(o) === 'ready' && o.fulfilment !== 'pickup') h += '<button class="btn ghost" onclick="closeSheet();setOrderFulfilment(' + o.id + ', \\'picked_up\\')">Mark picked up</button>';
+  if (fulOf(o) === 'ready' && o.fulfilment === 'pickup') h += '<button class="btn ghost" onclick="closeSheet();setOrderFulfilment(' + o.id + ', \\'delivered\\')">Mark delivered</button>';
+  if (['received', 'preparing', 'ready'].indexOf(fulOf(o)) >= 0) h += '<button class="btn red" onclick="closeSheet();askCancelOrder(' + o.id + ')">Cancel order</button>';
+  h += '<button class="btn ghost" onclick="closeSheet()">Close</button>';
+  openSheet(h);
+}
+function askCancelOrder(id) {
+  confirmSheet({ title: 'Cancel this order?', body: 'The customer will not be charged. This cannot be undone.', okLabel: 'Cancel order', danger: true, onOk: function () { setOrderFulfilment(id, 'cancelled'); } });
+}
+function askRefund(id) {
+  confirmSheet({ title: 'Refund this payment?', body: 'Mark the payment as refunded. Record the actual refund in your bank app.', okLabel: 'Mark refunded', danger: true, onOk: function () { setPayment(id, 'refunded'); } });
+}
+function setVendorSection(s) { goVendorSection(s); }
 function renderVendor() {
   var d = state.data;
+  if (state.vendor) document.title = state.vendor.name + ' — Vendor portal';
   if (state.detailId && !state.adminDetail) { renderOrderDetail(); return; }
   var v = state.vendor;
-  var h = '<div class="card"><h2>' + esc(v ? v.name : 'Vendor') + '</h2>'
-    + '<p class="muted">' + (d && d.menu ? esc(d.menu.label) + ' ' + esc(d.menu.menu_date) : 'No menu published yet') + '</p>'
-    + '<button class="btn ' + (d && d.vendor.ordering_paused ? '' : 'red') + '" onclick="togglePause()">' + (d && d.vendor.ordering_paused ? 'Resume ordering' : 'Pause ordering (sold out)') + '</button>'
-    + '<button class="btn ghost" onclick="doVendorLogout()">Sign out</button>'
-    + '<div class="seg">'
-    + '<button type="button" class="' + (state.vendorSection === 'orders' ? 'sel' : '') + '" onclick="setVendorSection(\\'orders\\')">Orders</button>'
-    + '<button type="button" class="' + (state.vendorSection === 'publish' ? 'sel' : '') + '" onclick="setVendorSection(\\'publish\\')">Publish menu</button>'
-    + '<button type="button" class="' + (state.vendorSection === 'profile' ? 'sel' : '') + '" onclick="setVendorSection(\\'profile\\')">Profile</button>'
-    + '</div></div>';
-  if (state.vendorSection === 'publish') h += renderPublishForm();
+  var paused = d && d.vendor.ordering_paused;
+  var placeholderEtransfer = d && d.vendor.etransfer_is_placeholder;
+  var h = '<div class="vendor-shell">';
+  h += '<nav class="vendor-side" aria-label="Vendor"><button type="button" class="' + (state.vendorSection === 'orders' ? 'sel' : '') + '" onclick="goVendorSection(\\'orders\\')" ' + (state.vendorSection === 'orders' ? 'aria-current="page"' : '') + '>Orders</button>'
+    + '<button type="button" class="' + (state.vendorSection === 'menu' ? 'sel' : '') + '" onclick="goVendorSection(\\'menu\\')" ' + (state.vendorSection === 'menu' ? 'aria-current="page"' : '') + '>Menu</button>'
+    + '<button type="button" class="' + (state.vendorSection === 'profile' ? 'sel' : '') + '" onclick="goVendorSection(\\'profile\\')" ' + (state.vendorSection === 'profile' ? 'aria-current="page"' : '') + '>Profile</button>'
+    + '<button type="button" onclick="openCustomerPage()">View my customer page</button>'
+    + '<button type="button" onclick="doVendorLogout()">Sign out</button></nav>';
+  h += '<div class="vendor-main">';
+  h += '<header class="vendor-header"><div class="vh-left">';
+  if (v && d && d.vendor && d.vendor.logo_b64) h += '<img class="vlogo vlogo-sm" src="' + d.vendor.logo_b64 + '" alt="">';
+  else h += '<div class="vlogo vlogo-sm vlogo-ph" aria-hidden="true">' + esc(v ? v.name.charAt(0) : 'V') + '</div>';
+  h += '<span class="vh-name">' + esc(v ? v.name : 'Vendor') + '</span></div>'
+    + '<div class="vh-right"><label class="switch-wrap"><span>Taking orders</span><button type="button" class="switch' + (paused ? ' off' : '') + '" role="switch" aria-checked="' + (!paused) + '" aria-label="Taking orders" onclick="askTogglePause()"></button></label>'
+    + '<button type="button" class="icon-btn" aria-label="Vendor menu" onclick="openVendorOverflow()">\u22ef</button></div></header>';
+  
+  h += '<div class="vendor-content">';
+  if (paused) h += '<div class="notice show amber" role="status">Ordering is paused — customers see \u201cOrdering paused\u201d. <button type="button" class="linkbtn" onclick="askTogglePause()">Resume</button></div>';
+  if (placeholderEtransfer) h += '<div class="notice show amber" role="status">Add your e-transfer email so customers can pay you. <button type="button" class="linkbtn" onclick="goVendorSection(\\'profile\\')">Go to Profile</button></div>';
+  if (state.vendorSection === 'menu') h += renderPublishForm();
   else if (state.vendorSection === 'profile') h += renderProfileForm();
   else h += renderVendorOrders();
+  h += '</div></div>';
+  h += '<nav class="vendor-nav" aria-label="Vendor"><button type="button" class="' + (state.vendorSection === 'orders' ? 'sel' : '') + '" onclick="goVendorSection(\\'orders\\')" ' + (state.vendorSection === 'orders' ? 'aria-current="page"' : '') + '>Orders</button>'
+    + '<button type="button" class="' + (state.vendorSection === 'menu' ? 'sel' : '') + '" onclick="goVendorSection(\\'menu\\')" ' + (state.vendorSection === 'menu' ? 'aria-current="page"' : '') + '>Menu</button>'
+    + '<button type="button" class="' + (state.vendorSection === 'profile' ? 'sel' : '') + '" onclick="goVendorSection(\\'profile\\')" ' + (state.vendorSection === 'profile' ? 'aria-current="page"' : '') + '>Profile</button></nav>';
+  h += '</div>';
   document.getElementById('view-vendor').innerHTML = h;
+  showView('vendor');
 }
+function openVendorOverflow() {
+  var slug = state.vendor ? state.vendor.slug : '';
+  openSheet('<h2 style="margin-top:0">Vendor menu</h2>'
+    + '<button class="btn ghost" onclick="closeSheet();openCustomerPage()">View my customer page</button>'
+    + '<button class="btn ghost" onclick="closeSheet();doVendorLogout()">Sign out</button>'
+    + '<button class="btn ghost" onclick="closeSheet()">Close</button>');
+}
+function openCustomerPage() {
+  if (state.vendor) window.open('/?vendor=' + encodeURIComponent(state.vendor.slug), '_blank');
+}
+function askTogglePause() {
+  var paused = state.data && state.data.vendor.ordering_paused;
+  if (paused) {
+    confirmSheet({ title: 'Resume ordering?', body: 'Customers will be able to place orders again.', okLabel: 'Resume ordering', onOk: function () { doTogglePause(); } });
+  } else {
+    confirmSheet({ title: 'Pause ordering?', body: 'Customers will see \u201cOrdering paused\u201d. Existing orders are kept.', okLabel: 'Pause ordering', danger: true, onOk: function () { doTogglePause(); } });
+  }
+}
+function doTogglePause() {
+  var paused = !(state.data && state.data.vendor.ordering_paused);
+  api('setOrderingPaused', { slug: state.vendor.slug, paused: paused }).then(function () { loadVendor(); })
+    .catch(function (e) { toast(e.message); });
+}
+function togglePause() { askTogglePause(); }
 function renderVendorOrders() {
-  var h = '<div class="card"><h2>Orders (' + state.orders.length + ')</h2>';
+  var toPay = state.orders.filter(function (o) { return payOf(o) === 'awaiting_payment'; }).length;
+  var toPrep = state.orders.filter(function (o) { return fulOf(o) === 'received' || fulOf(o) === 'preparing'; }).length;
+  var ready = state.orders.filter(function (o) { return fulOf(o) === 'ready'; }).length;
+  var h = '<div class="orders-head"><h1>Orders</h1><button type="button" class="icon-btn" aria-label="Refresh orders" onclick="refreshOrders()">Refresh</button></div>'
+    + '<div class="summary-strip"><button type="button" onclick="setFilter(\\'to_pay\\')">To pay <b>' + toPay + '</b></button>'
+    + '<button type="button" onclick="setFilter(\\'preparing\\')">To prepare <b>' + toPrep + '</b></button>'
+    + '<button type="button" onclick="setFilter(\\'ready\\')">Ready <b>' + ready + '</b></button></div>'
+    + '<div class="filter-row" role="group" aria-label="Filter orders">';
   ORDER_FILTERS.forEach(function (f) {
-    var n = f.id === 'all' ? state.orders.length : state.orders.filter(function (o) { return orderInFilter(o, f.id); }).length;
-    h += '<span class="chip' + (state.filter === f.id ? ' sel' : '') + '" onclick="setFilter(\\'' + f.id + '\\')">' + f.label + ' (' + n + ')</span>';
+    var n = f.id === 'needs_action' ? state.orders.filter(function (o) { return orderInFilter(o, 'needs_action'); }).length : state.orders.filter(function (o) { return orderInFilter(o, f.id); }).length;
+    h += '<button type="button" class="chip' + (state.filter === f.id ? ' sel' : '') + '" onclick="setFilter(\\'' + f.id + '\\')" aria-pressed="' + (state.filter === f.id) + '">' + f.label + ' <span class="chip-count">' + n + '</span></button>';
   });
-  var list = state.orders.filter(function (o) { return orderInFilter(o, state.filter); });
-  if (!list.length) h += '<p class="muted">No orders here yet.</p>';
+  h += '</div>';
+  var list = visibleOrders();
+  if (!state.orders.length) {
+    h += '<div class="card"><h2>No orders yet</h2><p class="muted">Share your link to get your first order.</p><button class="btn" onclick="goVendorSection(\\'profile\\')">Copy my ordering link</button></div>';
+  } else if (!list.length) {
+    h += '<div class="card"><p class="muted">No orders match this filter.</p><button type="button" class="linkbtn" onclick="setFilter(\\'needs_action\\')">Show orders that need action</button></div>';
+  }
+  h += '<div class="order-grid">';
   list.forEach(function (o) { h += orderCardHtml(o, false); });
   h += '</div>';
   return h;
@@ -2752,7 +3379,7 @@ function deleteExample(id) {
   if (state.confirmDeleteId !== id) { state.confirmDeleteId = id; renderVendor(); return; }
   state.confirmDeleteId = null;
   api('deleteOrder', { order_id: id }).then(function () { state.detailId = null; loadVendor(); })
-    .catch(function (e) { alert(e.message); });
+    .catch(function (e) { toast(e.message); });
 }
 function renderOrderDetail() {
   var o = null;
@@ -2761,50 +3388,117 @@ function renderOrderDetail() {
   if (!o) { state.detailId = null; if (state.adminDetail) { state.adminDetail = false; renderAdmin(); } else { renderVendor(); } return; }
   var v = state.data ? state.data.vendor : null;
   var pickupPlace = (v && v.delivery_center) ? esc(v.delivery_center) : (o.vendor_name ? esc(o.vendor_name) : 'the vendor');
-  var h = '<div class="card"><button class="btn small ghost" onclick="closeDetail()">← Back to orders</button>'
-    + '<h2 style="margin-top:12px">' + esc(o.order_number) + (o.is_example ? ' <span class="badge gold">EXAMPLE</span>' : '') + '</h2>'
+  var pa = primaryAction(o);
+  var steps = ['received', 'paid', 'preparing', 'ready', 'delivered'];
+  var h = '<div class="detail-head"><button class="btn small ghost" onclick="closeDetail()">\u2039 Back to orders</button><h1>' + esc(o.order_number) + (o.is_example ? ' <span class="badge gold">Example</span>' : '') + '</h1><span class="muted">' + relTime(o.created_at) + '</span></div>'
     + (o.vendor_name ? '<p class="muted">' + esc(o.vendor_name) + '</p>' : '')
-    + '<p><span class="status st-' + payOf(o) + '">' + payLabel(o) + '</span> <span class="status st-' + fulOf(o) + '">' + fulLabel(o) + '</span></p>'
-    + '<p class="detail-line"><b>Customer</b><br>' + esc(o.customer_name) + '<br><a href="tel:' + esc(o.customer_phone.replace(/[^0-9+]/g, '')) + '">' + esc(o.customer_phone) + '</a></p>'
-    + '<p class="detail-line"><b>' + (o.fulfilment === 'pickup' ? 'Pickup' : 'Delivery') + '</b><br>' + (o.fulfilment === 'pickup' ? 'Customer collects from ' + pickupPlace : esc(o.address) + (o.postal_code ? '<br>' + esc(o.postal_code) : '')) + '</p>'
-    + '<p class="detail-line"><b>Payment</b><br>' + (o.payment_method === 'cash' ? 'Cash — pay on delivery/pickup' : 'E-transfer') + ' · ' + money(o.total_cents) + '</p>'
-    + (o.notes ? '<p class="detail-line"><b>Notes</b><br>' + esc(o.notes) + '</p>' : '')
-    + '<p class="detail-line"><b>Order</b><br>' + esc(o.pack_name) + ' — ' + money(o.total_cents) + '<br><span class="muted">' + o.dishes.map(function (x) { return esc(x.name) + ' (' + esc(x.category) + ')'; }).join(', ') + '</span></p>'
-    + '<p class="detail-line"><b>Placed</b><br>' + esc(o.created_at) + '</p>'
-    + '<p class="detail-line"><b>WhatsApp</b><br>' + esc(waLabel(o.whatsapp_status)) + (o.whatsapp_message_id ? ' · ' + esc(o.whatsapp_message_id) : '') + '</p>'
-    + (o.is_example ? '<p class="muted">Example order — shows what a real order looks like. Delete it when you no longer need it.</p>' : '')
-    + orderTrackButtons(o);
-  if (o.is_example && !state.adminDetail) h += '<button class="btn small red" onclick="deleteExample(' + o.id + ')">' + (state.confirmDeleteId === o.id ? 'Tap again to delete this example' : 'Delete example order') + '</button>';
-  h += '</div>';
+    + '<div class="card"><h2>Customer</h2><p><b>' + esc(o.customer_name) + '</b><br><a href="tel:' + esc(o.customer_phone.replace(/[^0-9+]/g, '')) + '">' + esc(o.customer_phone) + '</a></p></div>'
+    + '<div class="card"><h2>' + (o.fulfilment === 'pickup' ? 'Pickup' : 'Delivery') + '</h2><p>' + (o.fulfilment === 'pickup' ? 'Customer collects from ' + pickupPlace : esc(o.address) + (o.postal_code ? '<br>' + esc(o.postal_code) : '')) + '</p></div>'
+    + '<div class="card"><h2>Payment</h2><p>' + (o.payment_method === 'cash' ? 'Cash — pay on delivery/pickup' : 'E-transfer') + ' · ' + money(o.total_cents) + '</p>'
+    + '<p><span class="status st-' + payOf(o) + '">' + payLabel(o) + '</span> <span class="status st-' + fulOf(o) + '">' + fulLabel(o) + '</span></p></div>'
+    + (o.notes ? '<div class="card"><h2>Customer note</h2><p>' + esc(o.notes) + '</p></div>' : '')
+    + '<div class="card"><h2>Items</h2><p><b>' + esc(o.pack_name) + '</b> — ' + money(o.total_cents) + '</p><ul class="curry-list open">' + o.dishes.map(function (x) { return '<li>' + esc(x.name) + '</li>'; }).join('') + '</ul></div>'
+    + '<div class="card"><h2>Timeline</h2><p class="muted">Placed ' + relTime(o.created_at) + '</p>'
+    + '<ol class="timeline"><li class="done">New — ' + relTime(o.created_at) + '</li>'
+    + (payOf(o) !== 'awaiting_payment' ? '<li class="done">' + payLabel(o) + '</li>' : '<li>Payment: ' + payLabel(o) + '</li>')
+    + '<li>Fulfilment: ' + fulLabel(o) + '</li></ol></div>'
+    + '<div class="card"><h2>Notifications</h2><p class="muted">' + (o.whatsapp_status === 'failed' ? 'WhatsApp notification failed to send.' : o.whatsapp_status === 'sent' ? 'WhatsApp notification sent.' + (o.whatsapp_message_id ? ' ' + esc(o.whatsapp_message_id) : '') : 'WhatsApp notification not sent.') + '</p></div>'
+    + (o.is_example ? '<div class="card"><p class="muted">Example order — shows what a real order looks like. Delete it from the order details when you no longer need it.</p>'
+      + '<button class="btn small red" onclick="deleteExample(' + o.id + ')">' + (state.confirmDeleteId === o.id ? 'Tap again to delete this example' : 'Delete example order') + '</button></div>' : '')
+    + '<div class="card detail-actions">';
+  if (pa) h += '<button class="btn" onclick="' + pa.fn + '(' + o.id + ', \\'' + pa.arg + '\\')">' + pa.label + '</button>';
+  h += '<button class="btn ghost" onclick="openOrderMore(' + o.id + ')">\u22ef More actions</button></div>';
   document.getElementById(state.adminDetail ? 'view-admin' : 'view-vendor').innerHTML = h;
+  showView(state.adminDetail ? 'admin' : 'vendor');
+}
+function setFilter(f) { state.filter = f; if (state.adminDetail) { renderAdmin(); return; } renderVendor(); }
+function afterOrderChange() {
+  if (state.adminDetail) { loadAdminOrders(); } else { refreshOrders(); }
+}
+function setPayment(id, status) {
+  api('updateOrderStatus', { order_id: id, payment_status: status }).then(function () { afterOrderChange(); })
+    .catch(function (e) { toast(e.message); });
+}
+function setOrderFulfilment(id, status) {
+  api('updateOrderStatus', { order_id: id, fulfilment_status: status }).then(function () { afterOrderChange(); })
+    .catch(function (e) { toast(e.message); });
+}
+
+// ---------- Publish menu ----------
+function nextFridayISO(fromISO) {
+  var base = fromISO ? new Date(fromISO + 'T12:00:00') : new Date();
+  var d = new Date(base.getFullYear(), base.getMonth(), base.getDate());
+  var add = (5 - d.getDay() + 7) % 7;
+  if (add === 0) add = 7;
+  d.setDate(d.getDate() + add);
+  return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+function vancouverOffsetISO(localStr) {
+  // localStr like "2026-12-10T18:00" (vendor-typed, America/Vancouver).
+  // Build the ISO string with the real offset for that date — never
+  // hard-code -07:00 or -08:00.
+  var parts = localStr.split('T');
+  var dparts = parts[0].split('-');
+  var tparts = (parts[1] || '00:00').split(':');
+  var y = parseInt(dparts[0], 10), mo = parseInt(dparts[1], 10) - 1, da = parseInt(dparts[2], 10);
+  var hh = parseInt(tparts[0], 10), mm = parseInt(tparts[1], 10);
+  var probe = new Date(Date.UTC(y, mo, da, 12, 0, 0));
+  var fmt = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Vancouver', timeZoneName: 'shortOffset' });
+  var tz = fmt.formatToParts(probe).find(function (p) { return p.type === 'timeZoneName'; });
+  var off = tz ? tz.value : 'GMT-08:00';
+  var m = off.match(/GMT([+-])(\\d+)(?::(\\d+))?/);
+  var sign = m ? m[1] : '-';
+  var oh = m ? m[2].padStart(2, '0') : '08';
+  var om = m && m[3] ? m[3] : '00';
+  var pad = function (n) { return String(n).padStart(2, '0'); };
+  return y + '-' + pad(mo + 1) + '-' + pad(da) + 'T' + pad(hh) + ':' + pad(mm) + ':00' + sign + oh + ':' + om;
 }
 function ensurePub() {
   if (state.pub) return;
   var d = state.data;
+  var draft = null;
+  try { draft = JSON.parse(localStorage.getItem('pubDraft-' + (state.vendor ? state.vendor.slug : '')) || 'null'); } catch (e) {}
+  if (draft) { state.pub = draft; return; }
+  var date = nextFridayISO(d && d.menu ? d.menu.menu_date : null);
+  var dd = new Date(date + 'T12:00:00');
+  dd.setDate(dd.getDate() - 1);
+  var dl = dd.getFullYear() + '-' + String(dd.getMonth() + 1).padStart(2, '0') + '-' + String(dd.getDate()).padStart(2, '0') + 'T18:00';
   if (d && d.menu) {
-    // Start from this week's menu — vendors mostly repeat the same
-    // curries and swap one or two, so editing beats retyping.
     state.pub = {
-      label: d.menu.label, date: '', deadline: '', imageB64: null, imageName: '',
+      label: d.menu.label, date: date, deadline: dl, imageB64: null, imageName: '',
       dishes: d.dishes.map(function (x) { return { name: x.name, price: x.price_cents == null ? '' : (x.price_cents / 100).toFixed(2), category: x.category, halal: x.is_halal }; }),
       packs: d.packs.map(function (p) { return { name: p.name, price: (p.price_cents / 100).toFixed(2), dish_count: p.dish_count, freebies: p.freebies }; })
     };
   } else {
     state.pub = {
-      label: '', date: '', deadline: '', imageB64: null, imageName: '',
+      label: '', date: date, deadline: dl, imageB64: null, imageName: '',
       dishes: [{ name: '', price: '', category: 'curry', halal: false }, { name: '', price: '', category: 'curry', halal: false }, { name: '', price: '', category: 'curry', halal: false }],
       packs: [{ name: '', price: '', dish_count: 5, freebies: '' }]
     };
   }
 }
-function pubSet(field, v) { ensurePub(); state.pub[field] = v; }
-function pubDishSet(i, field, v) { state.pub.dishes[i][field] = v; }
-function pubPackSet(i, field, v) { state.pub.packs[i][field] = v; }
-function pubAddDish() { ensurePub(); state.pub.dishes.push({ name: '', price: '', category: 'curry', halal: false }); renderVendor(); }
-function pubRemoveDish(i) { state.pub.dishes.splice(i, 1); renderVendor(); }
-function pubAddPack() { ensurePub(); state.pub.packs.push({ name: '', price: '', dish_count: 5, freebies: '' }); renderVendor(); }
-function pubRemovePack(i) { state.pub.packs.splice(i, 1); renderVendor(); }
-function pubRemoveImage() { state.pub.imageB64 = null; state.pub.imageName = ''; renderVendor(); }
+function savePubDraft() {
+  ensurePub();
+  try { localStorage.setItem('pubDraft-' + (state.vendor ? state.vendor.slug : ''), JSON.stringify(state.pub)); state.pubSaved = 'Draft saved'; } catch (e) {}
+  var el = document.getElementById('pub-draft-note');
+  if (el) el.textContent = state.pubSaved;
+}
+function pubSet(field, v) { ensurePub(); state.pub[field] = v; savePubDraft(); }
+function pubDishSet(i, field, v) { ensurePub(); state.pub.dishes[i][field] = v; savePubDraft(); }
+function pubPackSet(i, field, v) { ensurePub(); state.pub.packs[i][field] = v; savePubDraft(); }
+function pubAddDish() { ensurePub(); state.pub.dishes.push({ name: '', price: '', category: 'curry', halal: false }); savePubDraft(); renderVendor(); }
+function pubRemoveDish(i) { state.pub.dishes.splice(i, 1); savePubDraft(); renderVendor(); }
+function pubAddPack() { ensurePub(); state.pub.packs.push({ name: '', price: '', dish_count: 5, freebies: '' }); savePubDraft(); renderVendor(); }
+function pubRemovePack(i) { state.pub.packs.splice(i, 1); savePubDraft(); renderVendor(); }
+function pubRemoveImage() { state.pub.imageB64 = null; state.pub.imageName = ''; savePubDraft(); renderVendor(); }
+function pubPackCount(i, delta) {
+  ensurePub();
+  var n = parseInt(state.pub.packs[i].dish_count, 10) || 1;
+  n = Math.max(1, n + delta);
+  state.pub.packs[i].dish_count = n;
+  savePubDraft();
+  renderVendor();
+}
 function onFlyerFile(input) {
   var f = input.files && input.files[0];
   if (!f) return;
@@ -2813,14 +3507,15 @@ function onFlyerFile(input) {
   reader.onload = function (e) {
     var img = new Image();
     img.onload = function () {
-      // Shrink on the phone before uploading: max 800px wide, JPEG 0.8.
-      var w = img.width, h = img.height, max = 800;
+      // Shrink on the phone before uploading: max 1200px wide, JPEG 0.8.
+      var w = img.width, h = img.height, max = 1200;
       if (w > max) { h = Math.round(h * max / w); w = max; }
       var c = document.createElement('canvas');
       c.width = w; c.height = h;
       c.getContext('2d').drawImage(img, 0, 0, w, h);
       state.pub.imageB64 = c.toDataURL('image/jpeg', 0.8);
       state.pub.imageName = f.name;
+      savePubDraft();
       renderVendor();
     };
     img.onerror = function () { note('pub-notice', 'That file is not a readable image.'); };
@@ -2831,64 +3526,113 @@ function onFlyerFile(input) {
 function renderPublishForm() {
   ensurePub();
   var d = state.data, p = state.pub;
-  var h = '<div class="card"><details' + (state.pubOpen ? ' open' : '') + ' ontoggle="state.pubOpen=this.open"><summary><b>Publish next week\\'s menu</b></summary>';
-  if (d && d.menu && d.menu.image_b64) h += '<p class="muted">Current menu flyer:</p><img class="flyer-preview" src="' + d.menu.image_b64 + '" alt="Current menu flyer">';
-  h += '<label>Label<input type="text" placeholder="Friday Special" value="' + esc(p.label) + '" oninput="pubSet(\\'label\\', this.value)"></label>'
-    + '<label>Menu date<input type="date" value="' + esc(p.date) + '" onchange="pubSet(\\'date\\', this.value)"></label>'
-    + '<label>Order deadline<input type="datetime-local" value="' + esc(p.deadline) + '" onchange="pubSet(\\'deadline\\', this.value)"></label>'
-    + '<label>Menu flyer photo (optional)<input type="file" accept="image/*" onchange="onFlyerFile(this)"></label>'
-    + '<p class="muted">The flyer photo from your WhatsApp post — it shows at the top of the customer page. The photo is shrunk on your phone before uploading.</p>';
+  var placeholderEtransfer = d && d.vendor.etransfer_is_placeholder;
+  var h = '<div class="publish-head"><h1>Next menu</h1><span class="muted" id="pub-draft-note">' + esc(state.pubSaved || '') + '</span></div>';
+  if (d && d.menu) h += '<p><span class="badge live-badge">Currently live: ' + esc(d.menu.label) + ' — ' + esc(fmtDate(d.menu.menu_date)) + '</span></p>';
+  if (placeholderEtransfer) h += '<div class="notice show amber" role="alert">You can\u2019t take e-transfer orders until you save a real e-transfer email. <button type="button" class="linkbtn" onclick="goVendorSection(\\'profile\\')">Add it in Profile</button></div>';
+  h += '<div class="publish-cols"><div class="publish-form">';
+  h += '<section class="card"><h2>1 · Details</h2>'
+    + '<label for="pub-label">Menu label<input type="text" id="pub-label" placeholder="Friday Special" value="' + esc(p.label) + '" oninput="pubSet(\\'label\\', this.value)"></label>'
+    + '<label for="pub-date">Menu date<input type="date" id="pub-date" value="' + esc(p.date) + '" onchange="pubSet(\\'date\\', this.value)"></label>'
+    + '<label for="pub-deadline">Order deadline<input type="datetime-local" id="pub-deadline" value="' + esc(p.deadline) + '" onchange="pubSet(\\'deadline\\', this.value)"></label>'
+    + '<p class="muted">Orders close ' + (p.deadline ? esc(fmtDeadline(vancouverOffsetISO(p.deadline))) : '—') + '</p>'
+    + '</section>';
+  h += '<section class="card"><h2>2 · Flyer</h2>'
+    + '<label class="dropzone" for="pub-flyer">Tap to add your flyer photo<span class="muted">The photo from your WhatsApp post — resized to 1200px on your phone before uploading.</span></label>'
+    + '<input type="file" id="pub-flyer" accept="image/*" onchange="onFlyerFile(this)">';
   if (p.imageB64) h += '<img class="flyer-preview" src="' + p.imageB64 + '" alt="New flyer preview"><button type="button" class="btn small ghost" onclick="pubRemoveImage()">Remove photo</button>';
-  h += '<h3>Dishes</h3>';
+  else if (d && d.menu && d.menu.image_b64) h += '<p class="muted">Current menu flyer:</p><img class="flyer-preview" src="' + d.menu.image_b64 + '" alt="Current menu flyer">';
+  h += '</section>';
+  h += '<section class="card"><h2>3 · Curries</h2>';
   p.dishes.forEach(function (x, i) {
-    h += '<div class="form-row">'
-      + '<input type="text" placeholder="Dish name" value="' + esc(x.name) + '" oninput="pubDishSet(' + i + ', \\'name\\', this.value)">'
-      + '<div class="rowline"><input type="text" inputmode="decimal" placeholder="Price $ — blank = included" value="' + esc(x.price) + '" oninput="pubDishSet(' + i + ', \\'price\\', this.value)">'
-      + '<select onchange="pubDishSet(' + i + ', \\'category\\', this.value)">'
+    h += '<div class="form-row"><div class="dish-row-head"><label for="dish-name-' + i + '">Dish name</label>'
+      + '<button type="button" class="icon-btn" aria-label="Remove ' + esc(x.name || 'dish') + '" onclick="pubRemoveDish(' + i + ')">\u2715</button></div>'
+      + '<input type="text" id="dish-name-' + i + '" placeholder="Mutton Curry" value="' + esc(x.name) + '" oninput="pubDishSet(' + i + ', \\'name\\', this.value)">'
+      + '<div class="rowline"><div class="field-col"><label for="dish-price-' + i + '">Price (optional)</label><div class="price-input"><span aria-hidden="true">$</span><input type="text" id="dish-price-' + i + '" inputmode="decimal" placeholder="12.50" value="' + esc(x.price) + '" oninput="pubDishSet(' + i + ', \\'price\\', this.value)"></div><p class="muted">Leave blank if included in a pack</p></div>'
+      + '<div class="field-col"><label for="dish-cat-' + i + '">Type</label><select id="dish-cat-' + i + '" onchange="pubDishSet(' + i + ', \\'category\\', this.value)">'
       + '<option value="curry"' + (x.category === 'curry' ? ' selected' : '') + '>Curry</option>'
-      + '<option value="extra"' + (x.category === 'extra' ? ' selected' : '') + '>Extra</option></select></div>'
-      + '<div class="rowline"><label class="check"><input type="checkbox"' + (x.halal ? ' checked' : '') + ' onchange="pubDishSet(' + i + ', \\'halal\\', this.checked)"> Halal</label>'
-      + '<button type="button" class="btn small ghost" onclick="pubRemoveDish(' + i + ')">Remove</button></div>'
+      + '<option value="extra"' + (x.category === 'extra' ? ' selected' : '') + '>Extra</option></select></div></div>'
+      + '<label class="halal-chip"><input type="checkbox"' + (x.halal ? ' checked' : '') + ' onchange="pubDishSet(' + i + ', \\'halal\\', this.checked)"> Halal</label>'
       + '</div>';
   });
-  h += '<button type="button" class="btn ghost" onclick="pubAddDish()">+ Add a dish</button>';
-  h += '<h3>Packs</h3>';
+  h += '<button type="button" class="btn ghost" onclick="pubAddDish()">+ Add a dish</button></section>';
+  h += '<section class="card"><h2>4 · Extras</h2><p class="muted">Extras are dishes with Type set to Extra above — they show as \u201cAsk vendor for the price\u201d to customers.</p></section>';
+  h += '<section class="card"><h2>5 · Packs</h2>';
   p.packs.forEach(function (x, i) {
-    h += '<div class="form-row">'
-      + '<input type="text" placeholder="Pack name" value="' + esc(x.name) + '" oninput="pubPackSet(' + i + ', \\'name\\', this.value)">'
-      + '<div class="rowline"><input type="text" inputmode="decimal" placeholder="Price $" value="' + esc(x.price) + '" oninput="pubPackSet(' + i + ', \\'price\\', this.value)">'
-      + '<input type="number" min="1" placeholder="Dishes to pick" value="' + esc(x.dish_count) + '" oninput="pubPackSet(' + i + ', \\'dish_count\\', this.value)"></div>'
-      + '<input type="text" placeholder="Freebies, e.g. Free Papadam &amp; Moru Chilly" value="' + esc(x.freebies) + '" oninput="pubPackSet(' + i + ', \\'freebies\\', this.value)">'
-      + '<div class="rowline"><button type="button" class="btn small ghost" onclick="pubRemovePack(' + i + ')">Remove pack</button></div>'
+    h += '<div class="form-row"><div class="dish-row-head"><label for="pack-name-' + i + '">Pack name</label>'
+      + '<button type="button" class="icon-btn" aria-label="Remove ' + esc(x.name || 'pack') + '" onclick="pubRemovePack(' + i + ')">\u2715</button></div>'
+      + '<input type="text" id="pack-name-' + i + '" placeholder="5-Curries Pack" value="' + esc(x.name) + '" oninput="pubPackSet(' + i + ', \\'name\\', this.value)">'
+      + '<div class="rowline"><div class="field-col"><label for="pack-price-' + i + '">Price</label><div class="price-input"><span aria-hidden="true">$</span><input type="text" id="pack-price-' + i + '" inputmode="decimal" placeholder="65.00" value="' + esc(x.price) + '" oninput="pubPackSet(' + i + ', \\'price\\', this.value)"></div></div>'
+      + '<div class="field-col"><label>Dishes to pick</label><div class="stepper"><button type="button" class="icon-btn" aria-label="Fewer dishes" onclick="pubPackCount(' + i + ', -1)">\u2212</button><span>' + esc(x.dish_count) + '</span><button type="button" class="icon-btn" aria-label="More dishes" onclick="pubPackCount(' + i + ', 1)">+</button></div></div></div>'
+      + '<label for="pack-free-' + i + '">Freebies</label><input type="text" id="pack-free-' + i + '" placeholder="Free Papadam &amp; Moru Chilly" value="' + esc(x.freebies) + '" oninput="pubPackSet(' + i + ', \\'freebies\\', this.value)">'
       + '</div>';
   });
-  h += '<button type="button" class="btn ghost" onclick="pubAddPack()">+ Add a pack</button>'
-    + '<div class="notice" id="pub-notice"></div>'
-    + '<button class="btn" onclick="publishMenu()">Publish menu</button>'
-    + '<p class="muted">Publishing archives the current menu. Orders already placed keep working.</p>'
-    + '</details></div>';
+  h += '<button type="button" class="btn ghost" onclick="pubAddPack()">+ Add a pack</button></section>';
+  h += '<section class="card"><h2>6 · Review &amp; publish</h2>'
+    + '<div class="mini-preview"><b>' + esc(p.label || 'Your menu') + '</b><br><span class="muted">' + (p.date ? esc(fmtDate(p.date)) : '') + ' · ' + p.packs.map(function (x) { return esc(x.name) + ' $' + esc(x.price); }).join(' · ') + '</span></div>'
+    + '<div class="notice" id="pub-notice" role="alert"></div>'
+    + '<button class="btn" onclick="askPublishMenu()">Review &amp; publish</button>'
+    + '<p class="muted">Publishing replaces your current menu' + (d && d.menu ? ' (' + esc(d.menu.label) + ')' : '') + '. Existing orders are kept.</p>'
+    + '</section></div>';
+  h += '<aside class="card preview-card"><h2>How customers see it</h2><p><b>' + esc(p.label || 'Your menu') + '</b></p><p class="muted">' + (p.date ? esc(fmtDate(p.date)) : '') + '</p>'
+    + p.packs.map(function (x) { return '<p>' + esc(x.name) + ' — $' + esc(x.price) + '<br><span class="muted">' + esc(x.freebies || '') + '</span></p>'; }).join('')
+    + '<p class="muted">' + p.dishes.filter(function (x) { return x.name; }).map(function (x) { return esc(x.name); }).join(', ') + '</p></aside>';
+  h += '</div>';
   return h;
 }
-function setFilter(f) { state.filter = f; renderVendor(); }
-function afterOrderChange() {
-  // Refresh whichever list the change came from, and re-render the
-  // detail view if one is open.
-  if (state.adminDetail) { loadAdminOrders(); } else { loadVendor(); }
+function askPublishMenu() {
+  ensurePub();
+  var p = state.pub;
+  var d = state.data;
+  confirmSheet({ title: 'Publish this menu?', body: 'Publishing replaces your current menu' + (d && d.menu ? ' (' + d.menu.label + ')' : '') + '. Existing orders are kept.', okLabel: 'Publish', onOk: function () { publishMenu(); } });
 }
-function setPayment(id, status) {
-  api('updateOrderStatus', { order_id: id, payment_status: status }).then(function () { afterOrderChange(); })
-    .catch(function (e) { alert(e.message); });
+function publishMenu() {
+  ensurePub();
+  var p = state.pub;
+  var d = state.data;
+  if (d && d.vendor.etransfer_is_placeholder) {
+    note('pub-notice', 'Save your real e-transfer email in Profile first — customers need it to pay you.');
+    return;
+  }
+  var badPrice = null;
+  var dishes = [];
+  p.dishes.forEach(function (x) {
+    var name = (x.name || '').trim();
+    if (!name) return;
+    var cents = null;
+    if (x.price !== '' && x.price !== undefined && x.price !== null) {
+      var v = parseFloat(x.price);
+      if (isNaN(v) || v < 0) { badPrice = name; return; }
+      cents = Math.round(v * 100);
+    }
+    dishes.push({ name: name, detail: '', category: x.category || 'curry', is_halal: !!x.halal, price_cents: cents });
+  });
+  var packs = [];
+  p.packs.forEach(function (x) {
+    var name = (x.name || '').trim();
+    if (!name) return;
+    var v = parseFloat(x.price);
+    if (x.price === '' || x.price === undefined || isNaN(v) || v < 0) { badPrice = name; return; }
+    var n = parseInt(x.dish_count, 10);
+    if (isNaN(n) || n < 1) { badPrice = name; return; }
+    packs.push({ name: name, dish_count: n, price_cents: Math.round(v * 100), freebies: (x.freebies || '').trim() });
+  });
+  if (badPrice) { note('pub-notice', 'Check the price for ' + badPrice + ' — use a number like 12.50, or leave it blank for dishes included in a pack.'); return; }
+  if (!p.label || !p.date || !p.deadline || !dishes.length || !packs.length) { note('pub-notice', 'Fill in the label, date, deadline, at least one dish and one pack.'); return; }
+  var deadlineAt = p.deadline.length === 16 ? vancouverOffsetISO(p.deadline) : p.deadline;
+  var args = { slug: state.vendor.slug, label: p.label.trim(), menu_date: p.date, deadline_at: deadlineAt, dishes: dishes, packs: packs };
+  if (p.imageB64) args.image_b64 = p.imageB64;
+  api('publishMenu', args)
+    .then(function (j) {
+      state.pub = null;
+      try { localStorage.removeItem('pubDraft-' + state.vendor.slug); } catch (e) {}
+      loadVendor();
+      var url = 'https://food.prishanfernando.com/?vendor=' + state.vendor.slug;
+      openSheet('<h2 style="margin-top:0">Menu published</h2><p>Your new menu is live.</p><p class="muted">' + esc(url) + '</p><button class="btn" onclick="copyText(\\'' + url + '\\', \\'Link copied\\')">Copy share link</button><button class="btn ghost" onclick="closeSheet()">Done</button>');
+    })
+    .catch(function (e) { note('pub-notice', e.message); });
 }
-function setFulfilment(id, status) {
-  api('updateOrderStatus', { order_id: id, fulfilment_status: status }).then(function () { afterOrderChange(); })
-    .catch(function (e) { alert(e.message); });
-}
-function togglePause() {
-  var paused = !(state.data && state.data.vendor.ordering_paused);
-  api('setOrderingPaused', { slug: state.vendor.slug, paused: paused }).then(function () {
-    loadVendor();
-  }).catch(function (e) { alert(e.message); });
-}
+
 // ---------- Vendor profile ----------
 function renderProfileForm() {
   var p = state.profile;
@@ -2902,33 +3646,42 @@ function renderProfileForm() {
     return '<div class="card"><h2>Profile</h2><p class="muted">Loading…</p></div>';
   }
   var logo = state.profileLogo !== undefined ? state.profileLogo : (p.logo_b64 || '');
-  var h = '<div class="card"><h2>Profile</h2><p class="muted">What customers see on your ordering page and in the vendor list.</p>'
+  var h = '<div class="publish-head"><h1>Profile</h1><span class="muted">What customers see on your ordering page and in the vendor list.</span></div>'
     + '<div class="notice' + (state.profileNotice ? ' show' : '') + '" id="prof-notice">' + esc(state.profileNotice || '') + '</div>';
-  if (logo) h += '<img class="vlogo vlogo-lg" src="' + logo + '" alt="Your logo">';
-  h += '<label>Logo (optional)<input type="file" accept="image/*" onchange="onLogoFile(this)"></label>'
-    + '<p class="muted">Shown on your ordering page and in the vendor list. The photo is shrunk on your phone before uploading.</p>';
-  if (logo) h += '<button type="button" class="btn small ghost" onclick="removeLogo()">Remove logo</button>';
-  h += '<label>Business name<input type="text" value="' + esc(p.name) + '" oninput="profSet(\\'name\\', this.value)"></label>'
-    + '<label>Tagline<input type="text" value="' + esc(p.tagline || '') + '" oninput="profSet(\\'tagline\\', this.value)"></label>'
-    + '<label>Phone<input type="tel" value="' + esc(p.phone || '') + '" oninput="profSet(\\'phone\\', this.value)"></label>'
-    + '<label>Email (for magic-link sign-in)<input type="text" inputmode="email" value="' + esc(p.email || '') + '" oninput="profSet(\\'email\\', this.value)"></label>'
-    + '<label>E-transfer email<input type="text" inputmode="email" value="' + esc(p.etransfer_email || '') + '" oninput="profSet(\\'etransfer_email\\', this.value)"></label>'
-    + '<label>Delivery area / notes<input type="text" value="' + esc(p.delivery_area || '') + '" oninput="profSet(\\'delivery_area\\', this.value)"></label>'
-    + '<label>Pickup / delivery centre<input type="text" value="' + esc(p.delivery_center || '') + '" oninput="profSet(\\'delivery_center\\', this.value)"></label>'
-    + '<label>Delivery radius (km)<input type="number" min="0" value="' + (p.delivery_radius_km == null ? '' : esc(p.delivery_radius_km)) + '" oninput="profSet(\\'delivery_radius_km\\', this.value)"></label>'
-    + '<button class="btn" onclick="saveProfile()">Save profile</button>'
-    + '</div>';
+  h += '<section class="card"><h2>Business</h2>'
+    + '<div class="logo-row">' + (logo ? '<img class="vlogo vlogo-lg" src="' + logo + '" alt="Your logo">' : '<div class="vlogo vlogo-lg vlogo-ph" aria-hidden="true">' + esc((p.name || 'V').charAt(0)) + '</div>')
+    + '<label class="avatar-btn" for="logo-file">Change logo</label><input type="file" id="logo-file" accept="image/*" onchange="onLogoFile(this)"></div>'
+    + (logo ? '<button type="button" class="btn small ghost" onclick="removeLogo()">Remove logo</button>' : '')
+    + '<label for="prof-name">Business name<input type="text" id="prof-name" value="' + esc(p.name) + '" oninput="profSet(\\'name\\', this.value)"></label>'
+    + '<label for="prof-tagline">Tagline<input type="text" id="prof-tagline" value="' + esc(p.tagline || '') + '" oninput="profSet(\\'tagline\\', this.value)"></label></section>';
+  h += '<section class="card"><h2>Contact</h2>'
+    + '<label for="prof-phone">Phone<input type="tel" id="prof-phone" autocomplete="tel" value="' + esc(p.phone || '') + '" oninput="profSet(\\'phone\\', this.value)"></label>'
+    + '<label for="prof-email">Email (for magic-link sign-in)<input type="email" id="prof-email" autocomplete="email" value="' + esc(p.email || '') + '" oninput="profSet(\\'email\\', this.value)"></label></section>';
+  h += '<section class="card"><h2>Payments</h2>'
+    + '<label for="prof-etransfer">E-transfer email<input type="email" id="prof-etransfer" autocomplete="email" value="' + esc(p.etransfer_email || '') + '" oninput="profSet(\\'etransfer_email\\', this.value)"></label>'
+    + '<p class="muted">Customers send e-transfers here.</p></section>';
+  h += '<section class="card"><h2>Delivery</h2>'
+    + '<label for="prof-area">Delivery area / notes<input type="text" id="prof-area" value="' + esc(p.delivery_area || '') + '" oninput="profSet(\\'delivery_area\\', this.value)"></label>'
+    + '<label for="prof-center">Pickup / delivery centre<input type="text" id="prof-center" value="' + esc(p.delivery_center || '') + '" oninput="profSet(\\'delivery_center\\', this.value)"></label>'
+    + '<label for="prof-radius">Delivery radius (km)<input type="number" id="prof-radius" min="0" inputmode="numeric" value="' + (p.delivery_radius_km == null ? '' : esc(p.delivery_radius_km)) + '" oninput="profSet(\\'delivery_radius_km\\', this.value)"></label></section>';
   var url = 'https://food.prishanfernando.com/?vendor=' + p.slug;
-  h += '<div class="card"><h2>Share your ordering link</h2><p class="muted">Customers open this link to order from you.</p>'
-    + '<div class="share-row"><input type="text" readonly value="' + esc(url) + '" id="share-url"><button class="btn small" onclick="copyShareLink()">Copy</button></div>'
-    + '<div class="notice" id="share-notice"></div></div>';
-  h += '<div class="card"><h2>Change my PIN</h2>'
-    + '<label>New 6-digit PIN<input type="password" id="newpin" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="••••••"></label>'
+  h += '<section class="card"><h2>Share link</h2><p class="muted">Customers open this link to order from you.</p>'
+    + '<div class="share-row"><input type="text" readonly value="' + esc(url) + '" id="share-url" aria-label="Your ordering link"><button type="button" class="btn small" id="share-copy-btn" onclick="copyShareLink()">Copy</button></div>'
+    + '<div class="share-row"><button type="button" class="btn small ghost" onclick="shareLink()">Share…</button><button type="button" class="btn small ghost" onclick="window.open(\\'' + esc(url) + '\\', \\'_blank\\')">Open page</button></div>'
+    + '<div class="notice" id="share-notice"></div></section>';
+  h += '<section class="card"><h2>Security (PIN)</h2>'
+    + '<label for="newpin">New 6-digit PIN<input type="password" id="newpin" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="new-password" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022"></label>'
+    + '<label for="newpin2">Confirm new PIN<input type="password" id="newpin2" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="new-password" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022"></label>'
     + '<div class="notice" id="pin-notice"></div>'
-    + '<button class="btn" onclick="doChangePin()">Update PIN</button></div>';
+    + '<button class="btn" onclick="doChangePin()">Update PIN</button></section>';
+  if (state.profileDirty) h += '<div class="save-bar"><span>Unsaved changes</span><button type="button" class="btn small" onclick="saveProfile()">Save</button><button type="button" class="btn small ghost" onclick="discardProfile()">Discard</button></div>';
   return h;
 }
-function profSet(field, v) { if (state.profile) state.profile[field] = v; }
+function profSet(field, v) { if (state.profile) { state.profile[field] = v; state.profileDirty = true; } var bar = document.querySelector('.save-bar'); if (!bar) renderVendor(); }
+function discardProfile() {
+  state.profile = null; state.profileLogo = undefined; state.profileDirty = false; state.profileNotice = '';
+  renderVendor();
+}
 function saveProfile() {
   var p = state.profile;
   if (!p) return;
@@ -2950,7 +3703,9 @@ function saveProfile() {
   api('updateVendorProfile', args).then(function (j) {
     state.profile = j.vendor;
     state.profileLogo = undefined;
+    state.profileDirty = false;
     state.profileNotice = 'Profile saved.';
+    toast('Profile saved');
     loadVendor();
   }).catch(function (e) { note('prof-notice', e.message); });
 }
@@ -2961,13 +3716,13 @@ function onLogoFile(input) {
   reader.onload = function (e) {
     var img = new Image();
     img.onload = function () {
-      // Logos are small: max 400px wide, JPEG 0.75.
       var w = img.width, h = img.height, max = 400;
       if (w > max) { h = Math.round(h * max / w); w = max; }
       var c = document.createElement('canvas');
       c.width = w; c.height = h;
       c.getContext('2d').drawImage(img, 0, 0, w, h);
       state.profileLogo = c.toDataURL('image/jpeg', 0.75);
+      state.profileDirty = true;
       renderVendor();
     };
     img.onerror = function () { note('prof-notice', 'That file is not a readable image.'); };
@@ -2975,57 +3730,36 @@ function onLogoFile(input) {
   };
   reader.readAsDataURL(f);
 }
-function removeLogo() { state.profileLogo = ''; renderVendor(); }
+function removeLogo() { state.profileLogo = ''; state.profileDirty = true; renderVendor(); }
 function copyShareLink() {
   var el = document.getElementById('share-url');
-  var done = function () { note('share-notice', 'Link copied.'); };
+  var btn = document.getElementById('share-copy-btn');
+  var done = function () { if (btn) { btn.textContent = '\u2713 Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 2000); } toast('Link copied'); };
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(el.value).then(done, function () { el.select(); document.execCommand('copy'); done(); });
   } else { el.select(); document.execCommand('copy'); done(); }
 }
-function publishMenu() {
-  ensurePub();
-  var p = state.pub;
-  var badPrice = null;
-  var dishes = [];
-  p.dishes.forEach(function (d) {
-    var name = (d.name || '').trim();
-    if (!name) return;
-    var cents = null;
-    if (d.price !== '' && d.price !== undefined && d.price !== null) {
-      var v = parseFloat(d.price);
-      if (isNaN(v) || v < 0) { badPrice = name; return; }
-      cents = Math.round(v * 100);
-    }
-    dishes.push({ name: name, detail: '', category: d.category || 'curry', is_halal: !!d.halal, price_cents: cents });
-  });
-  var packs = [];
-  p.packs.forEach(function (x) {
-    var name = (x.name || '').trim();
-    if (!name) return;
-    var v = parseFloat(x.price);
-    if (x.price === '' || x.price === undefined || isNaN(v) || v < 0) { badPrice = name; return; }
-    var n = parseInt(x.dish_count, 10);
-    if (isNaN(n) || n < 1) { badPrice = name; return; }
-    packs.push({ name: name, dish_count: n, price_cents: Math.round(v * 100), freebies: (x.freebies || '').trim() });
-  });
-  if (badPrice) { note('pub-notice', 'Check the price for ' + badPrice + ' — use a number like 12.50, or leave it blank for dishes included in a pack.'); return; }
-  if (!p.label || !p.date || !p.deadline || !dishes.length || !packs.length) { note('pub-notice', 'Fill in the label, date, deadline, at least one dish and one pack.'); return; }
-  var deadlineAt = p.deadline.length === 16 ? p.deadline + ':00-07:00' : p.deadline;
-  var args = { slug: state.vendor.slug, label: p.label.trim(), menu_date: p.date, deadline_at: deadlineAt, dishes: dishes, packs: packs };
-  if (p.imageB64) args.image_b64 = p.imageB64;
-  api('publishMenu', args)
-    .then(function () { state.pub = null; loadVendor(); })
-    .catch(function (e) { note('pub-notice', e.message); });
+function shareLink() {
+  var el = document.getElementById('share-url');
+  if (!el) return;
+  if (navigator.share) { navigator.share({ title: 'Order from ' + (state.vendor ? state.vendor.name : ''), url: el.value }).catch(function () {}); }
+  else copyShareLink();
 }
 
-    // ---------- Super-admin ----------
+// ---------- Super-admin ----------
 function loadAdmin() {
-  api('adminListVendors', {}).then(function (j) {
+  document.getElementById('view-admin').innerHTML = skeleton('<div class="skel skel-card"></div>');
+  showView('admin');
+  document.title = 'Admin — Sri Lankan Food Ordering';
+  api('adminWhoAmI', {}).then(function (j) {
+    if (!j.loggedIn) { state.admin.loggedIn = false; renderAdmin(); return; }
     state.admin.loggedIn = true;
-    state.admin.vendors = j.vendors;
-    loadAdminOrders();
-    loadAdminAudit();
+    return Promise.all([api('adminListVendors', {}), api('adminListOrders', {}), api('adminListAuditLog', { limit: 20 })]).then(function (res) {
+      state.admin.vendors = res[0].vendors;
+      state.admin.orders = res[1].orders;
+      state.admin.audit = res[2].entries;
+      renderAdmin();
+    });
   }).catch(function () {
     state.admin.loggedIn = false;
     renderAdmin();
@@ -3046,8 +3780,13 @@ function loadAdminAudit() {
 function doAdminLogin() {
   var pin = (document.getElementById('apin').value || '').trim();
   if (!pin) { note('admin-notice', 'Enter the admin PIN.'); return; }
+  var btn = document.getElementById('admin-login-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Signing in…'; }
   api('adminLogin', { pin: pin }).then(function () { loadAdmin(); })
-    .catch(function (e) { note('admin-notice', e.message); });
+    .catch(function (e) {
+      note('admin-notice', e.message);
+      if (btn) { btn.disabled = false; btn.textContent = 'Sign in'; }
+    });
 }
 function doAdminLogout() {
   api('adminLogout', {}).then(function () { state.admin.loggedIn = false; renderAdmin(); })
@@ -3057,29 +3796,27 @@ function renderAdmin() {
   var el = document.getElementById('view-admin');
   var a = state.admin;
   if (state.detailId && a.loggedIn && state.adminDetail) { renderOrderDetail(); return; }
-  if (!state.data) { el.innerHTML = '<div class="card"><h2>Admin</h2><p class="muted">Loading…</p></div>'; return; }
   if (!a.loggedIn) {
-    var setup = state.data.admin_setup;
-    var h = '<div class="card"><h2>Admin</h2>';
+    var setup = state.data ? state.data.admin_setup : true;
+    var h = '<div class="card login-card"><h1>Admin sign-in</h1>';
     if (!setup) {
-      h += '<p class="muted">Admin access isn\\'t set up yet.</p>'
+      h += '<p class="muted">Admin access isn\u2019t set up yet.</p>'
         + '<p class="muted">Set the ADMIN_PIN secret in the Cloudflare dashboard to enable the admin page.</p>';
     } else {
-      h += '<p class="muted">Prishan only — enter the admin PIN.</p>'
-        + '<label>Admin PIN<input type="password" id="apin" inputmode="numeric" autocomplete="current-password"></label>'
-        + '<div class="notice" id="admin-notice"></div>'
-        + '<button class="btn" onclick="doAdminLogin()">Sign in</button>';
+      h += '<label for="apin">Admin PIN</label><div class="pin-row"><input type="password" id="apin" inputmode="numeric" autocomplete="current-password"><button type="button" class="icon-btn" onclick="togglePinVisibility(\\'apin\\', this)" aria-label="Show PIN">Show</button></div>'
+        + '<div class="notice" id="admin-notice" role="alert"></div>'
+        + '<button class="btn" id="admin-login-btn" onclick="doAdminLogin()">Sign in</button>';
     }
     h += '</div>';
     el.innerHTML = h;
     return;
   }
-  var h = '<div class="card"><h2>Admin</h2><p class="muted">All vendors, all orders.</p>'
+  var h2 = '<div class="card"><h1>Admin</h1><p class="muted">All vendors, all orders.</p>'
     + '<button class="btn ghost" onclick="doAdminLogout()">Sign out</button></div>';
-  h += '<div class="card"><h2>Vendors (' + a.vendors.length + ')</h2>'
+  h2 += '<div class="card"><h2>Vendors (' + a.vendors.length + ')</h2>'
     + '<div class="notice' + (a.notice ? ' show' : '') + '" id="admin-notice">' + esc(a.notice || '') + '</div>';
   a.vendors.forEach(function (v) {
-    h += '<div class="form-row"><b>' + esc(v.name) + '</b> <span class="vsub">' + esc(v.slug) + '</span>'
+    h2 += '<div class="form-row"><b>' + esc(v.name) + '</b> <span class="vsub">' + esc(v.slug) + '</span>'
       + ' <span class="status ' + (v.active ? 'st-delivered' : 'st-cancelled') + '">' + (v.active ? 'active' : 'deactivated') + '</span>'
       + (v.ordering_paused ? ' <span class="status st-ready">paused</span>' : '')
       + (v.has_pin ? '' : ' <span class="status st-cancelled">no PIN</span>')
@@ -3091,46 +3828,48 @@ function renderAdmin() {
       + '<button class="btn small ghost" onclick="adminTogglePause(' + v.id + ')">' + (v.ordering_paused ? 'Resume' : 'Pause') + '</button>'
       + '<button class="btn small ' + (v.active ? 'red' : '') + '" onclick="adminToggleActive(' + v.id + ')">' + (v.active ? 'Deactivate' : 'Reactivate') + '</button>'
       + '</div>';
-    if (a.editingId === v.id) h += adminEditFormHtml(v);
+    if (a.editingId === v.id) h2 += adminEditFormHtml(v);
     if (a.pinForId === v.id) {
-      h += '<label>New 6-digit PIN for ' + esc(v.name) + '<input type="text" id="apin-' + v.id + '" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="••••••"></label>'
+      h2 += '<label for="apin-' + v.id + '">New 6-digit PIN for ' + esc(v.name) + '</label><input type="password" id="apin-' + v.id + '" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="\u2022\u2022\u2022\u2022\u2022\u2022">'
         + '<button class="btn small" onclick="adminDoSetPin(' + v.id + ')">Save PIN</button>';
     }
-    h += '</div>';
+    h2 += '</div>';
   });
-  h += '<button class="btn ghost" onclick="adminToggleAdd()">' + (a.showAdd ? 'Cancel' : '+ Add a vendor') + '</button>';
-  if (a.showAdd) h += adminAddFormHtml();
-  h += '</div>';
-  h += '<div class="card"><h2>All orders (' + a.orders.length + ')</h2>';
+  h2 += '<button class="btn ghost" onclick="adminToggleAdd()">' + (a.showAdd ? 'Cancel' : '+ Add a vendor') + '</button>';
+  if (a.showAdd) h2 += adminAddFormHtml();
+  h2 += '</div>';
+  h2 += '<div class="card"><h2>All orders (' + a.orders.length + ')</h2><div class="filter-row">';
   ORDER_FILTERS.forEach(function (f) {
-    var n = f.id === 'all' ? a.orders.length : a.orders.filter(function (o) { return orderInFilter(o, f.id); }).length;
-    h += '<span class="chip' + (a.filter === f.id ? ' sel' : '') + '" onclick="adminSetFilter(\\'' + f.id + '\\')">' + f.label + ' (' + n + ')</span>';
+    var n = f.id === 'needs_action' ? a.orders.filter(function (o) { return orderInFilter(o, 'needs_action'); }).length : a.orders.filter(function (o) { return orderInFilter(o, f.id); }).length;
+    h2 += '<button type="button" class="chip' + (a.filter === f.id ? ' sel' : '') + '" onclick="adminSetFilter(\\'' + f.id + '\\')">' + f.label + ' <span class="chip-count">' + n + '</span></button>';
   });
+  h2 += '</div>';
   var list = a.orders.filter(function (o) { return orderInFilter(o, a.filter); });
-  if (!list.length) h += '<p class="muted">No orders here yet.</p>';
-  list.forEach(function (o) { h += orderCardHtml(o, true); });
-  h += '</div>';
-  h += '<div class="card"><h2>Recent admin activity</h2><div class="audit">';
-  if (!a.audit.length) h += '<p class="muted">No admin actions yet.</p>';
+  if (!list.length) h2 += '<p class="muted">No orders here yet.</p>';
+  h2 += '<div class="order-grid">';
+  list.forEach(function (o) { h2 += orderCardHtml(o, true); });
+  h2 += '</div></div>';
+  h2 += '<div class="card"><h2>Recent admin activity</h2><div class="audit">';
+  if (!a.audit.length) h2 += '<p class="muted">No admin actions yet.</p>';
   a.audit.forEach(function (e) {
-    h += '<div class="a-row"><span class="a-act">' + esc(e.action.replace(/_/g, ' ')) + '</span> <span class="a-who">· ' + esc(e.actor) + ' · ' + esc(e.created_at) + '</span>'
+    h2 += '<div class="a-row"><span class="a-act">' + esc(e.action.replace(/_/g, ' ')) + '</span> <span class="a-who">· ' + esc(e.actor) + ' · ' + esc(e.created_at) + '</span>'
       + (e.target_type ? '<br><span class="vsub">' + esc(e.target_type) + (e.target_id != null ? ' #' + e.target_id : '') + (e.details && e.details.slug ? ' · ' + esc(e.details.slug) : '') + (e.details && e.details.fields ? ' · ' + esc(e.details.fields.join(', ')) : '') + '</span>' : '')
       + '</div>';
   });
-  h += '</div></div>';
-  el.innerHTML = h;
+  h2 += '</div></div>';
+  el.innerHTML = h2;
 }
 function adminAddSet(field, v) { state.admin.add[field] = v; }
 function adminAddFormHtml() {
   var a = state.admin.add;
   return '<div class="form-row">'
-    + '<label>Name<input type="text" placeholder="Grandma Menu" value="' + esc(a.name || '') + '" oninput="adminAddSet(\\'name\\', this.value)"></label>'
-    + '<label>Slug<input type="text" placeholder="grandma-menu" value="' + esc(a.slug || '') + '" oninput="adminAddSet(\\'slug\\', this.value)"></label>'
-    + '<label>Phone<input type="tel" value="' + esc(a.phone || '') + '" oninput="adminAddSet(\\'phone\\', this.value)"></label>'
-    + '<label>Email<input type="text" inputmode="email" value="' + esc(a.email || '') + '" oninput="adminAddSet(\\'email\\', this.value)"></label>'
-    + '<label>Delivery area<input type="text" placeholder="Delta, Vancouver, Surrey…" value="' + esc(a.delivery_area || '') + '" oninput="adminAddSet(\\'delivery_area\\', this.value)"></label>'
-    + '<label>E-transfer email<input type="text" inputmode="email" value="' + esc(a.etransfer_email || '') + '" oninput="adminAddSet(\\'etransfer_email\\', this.value)"></label>'
-    + '<label>Tagline<input type="text" value="' + esc(a.tagline || '') + '" oninput="adminAddSet(\\'tagline\\', this.value)"></label>'
+    + '<label for="add-name">Name</label><input type="text" id="add-name" placeholder="Grandma Menu" value="' + esc(a.name || '') + '" oninput="adminAddSet(\\'name\\', this.value)">'
+    + '<label for="add-slug">Slug</label><input type="text" id="add-slug" placeholder="grandma-menu" value="' + esc(a.slug || '') + '" oninput="adminAddSet(\\'slug\\', this.value)">'
+    + '<label for="add-phone">Phone</label><input type="tel" id="add-phone" value="' + esc(a.phone || '') + '" oninput="adminAddSet(\\'phone\\', this.value)">'
+    + '<label for="add-email">Email</label><input type="email" id="add-email" inputmode="email" value="' + esc(a.email || '') + '" oninput="adminAddSet(\\'email\\', this.value)">'
+    + '<label for="add-area">Delivery area</label><input type="text" id="add-area" placeholder="Delta, Vancouver, Surrey…" value="' + esc(a.delivery_area || '') + '" oninput="adminAddSet(\\'delivery_area\\', this.value)">'
+    + '<label for="add-etransfer">E-transfer email</label><input type="email" id="add-etransfer" inputmode="email" value="' + esc(a.etransfer_email || '') + '" oninput="adminAddSet(\\'etransfer_email\\', this.value)">'
+    + '<label for="add-tagline">Tagline</label><input type="text" id="add-tagline" value="' + esc(a.tagline || '') + '" oninput="adminAddSet(\\'tagline\\', this.value)">'
     + '<button class="btn" onclick="adminDoAddVendor()">Add vendor</button></div>';
 }
 function adminToggleAdd() { state.admin.showAdd = !state.admin.showAdd; state.admin.notice = ''; renderAdmin(); }
@@ -3158,9 +3897,9 @@ function adminEditFormHtml(v) {
     + '<label>Name<input type="text" value="' + esc(e.name) + '" oninput="adminEditSet(' + v.id + ', \\'name\\', this.value)"></label>'
     + '<label>Slug<input type="text" value="' + esc(e.slug) + '" oninput="adminEditSet(' + v.id + ', \\'slug\\', this.value)"></label>'
     + '<label>Phone<input type="tel" value="' + esc(e.phone) + '" oninput="adminEditSet(' + v.id + ', \\'phone\\', this.value)"></label>'
-    + '<label>Email<input type="text" inputmode="email" value="' + esc(e.email) + '" oninput="adminEditSet(' + v.id + ', \\'email\\', this.value)"></label>'
+    + '<label>Email<input type="email" inputmode="email" value="' + esc(e.email) + '" oninput="adminEditSet(' + v.id + ', \\'email\\', this.value)"></label>'
     + '<label>Delivery area<input type="text" value="' + esc(e.delivery_area) + '" oninput="adminEditSet(' + v.id + ', \\'delivery_area\\', this.value)"></label>'
-    + '<label>E-transfer email<input type="text" inputmode="email" value="' + esc(e.etransfer_email) + '" oninput="adminEditSet(' + v.id + ', \\'etransfer_email\\', this.value)"></label>'
+    + '<label>E-transfer email<input type="email" inputmode="email" value="' + esc(e.etransfer_email) + '" oninput="adminEditSet(' + v.id + ', \\'email\\', this.value)"></label>'
     + '<label>Tagline<input type="text" value="' + esc(e.tagline) + '" oninput="adminEditSet(' + v.id + ', \\'tagline\\', this.value)"></label>'
     + '<button class="btn small" onclick="adminDoSaveEdit(' + v.id + ')">Save changes</button></div>';
 }
@@ -3190,7 +3929,7 @@ function adminDoSetPin(id) {
   state.admin.vendors.forEach(function (x) { if (x.id === id) v = x; });
   if (!v) return;
   var pin = (document.getElementById('apin-' + id).value || '').trim();
-  if (!/^\\d{6}$/.test(pin)) { state.admin.notice = 'The PIN must be 6 digits.'; renderAdmin(); return; }
+  if (pin.length !== 6) { state.admin.notice = 'The PIN must be 6 digits.'; renderAdmin(); return; }
   api('setVendorPin', { slug: v.slug, pin: pin }).then(function () {
     state.admin.pinForId = null; state.admin.notice = 'PIN set for ' + v.name + '.';
     loadAdmin();
@@ -3228,6 +3967,37 @@ export default {
     if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
       return new Response(pageHtml(), {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+
+    // Vendor portal deep links: /vendor, /vendor/orders, /vendor/menu,
+    // /vendor/profile — the client routes by pathname.
+    if (request.method === "GET" && (url.pathname === "/vendor" || url.pathname === "/vendor/" || url.pathname.startsWith("/vendor/"))) {
+      return new Response(pageHtml(), {
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/favicon.svg") {
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#1d4d2b"/><text x="32" y="42" font-size="28" font-weight="bold" fill="#faf6ee" text-anchor="middle">SL</text></svg>';
+      return new Response(svg, {
+        headers: { "content-type": "image/svg+xml", "cache-control": "public, max-age=86400" },
+      });
+    }
+
+    if (request.method === "GET" && url.pathname === "/manifest.webmanifest") {
+      const manifest = {
+        name: "Sri Lankan Food Ordering",
+        short_name: "SL Food",
+        description: "Order home-cooked Sri Lankan food from BC vendors.",
+        start_url: "/", 
+        display: "standalone",
+        background_color: "#faf6ee",
+        theme_color: "#1d4d2b",
+        icons: [{ src: "/favicon.svg", sizes: "any", type: "image/svg+xml", purpose: "any" }],
+      };
+      return new Response(JSON.stringify(manifest), {
+        headers: { "content-type": "application/manifest+json", "cache-control": "public, max-age=86400" },
       });
     }
 

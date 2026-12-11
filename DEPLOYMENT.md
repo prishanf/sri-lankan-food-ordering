@@ -14,6 +14,12 @@ no npm dependencies, no framework. It serves:
   deal per vendor); `?vendor=<slug>` opens one vendor's ordering page
   with their branding; `/admin` opens the admin login (the only way
   in — there is no Admin tab and no footer link)
+- `GET /vendor`, `/vendor/orders`, `/vendor/menu`, `/vendor/profile` —
+  the vendor portal (deep-linkable, history pushState). Customer
+  screens have no bottom tab bar; the footer carries a quiet
+  "Vendor sign-in" link to `/vendor`.
+- `GET /favicon.svg`, `GET /manifest.webmanifest` — app icon + PWA
+  manifest (add-to-home-screen)
 - `GET /flyer.jpg` — the vendor's menu flyer (base64-embedded at build)
 - `POST /actions` — `{ action, args }` JSON API backed by D1
 - `POST /mcp` — Streamable HTTP MCP server (protocol 2025-03-26),
@@ -27,7 +33,9 @@ published as a new menu row. See `schema.sql` and `seed.sql`.
 
 Key columns: `menus.image_b64` (that week's flyer photo, base64
 data URL, shown as the hero on the customer page);
-`orders.is_example` (the seeded example order), `orders.fulfilment`
+`orders.is_example` (the seeded example order — deleted from live
+data Dec 10 per the UI/UX brief; the seed still inserts it on a fresh
+deploy), `orders.fulfilment`
 (`delivery` | `pickup`), `orders.payment_method` (`etransfer` |
 `cash`); `vendors.pin_hash` (salted SHA-256 of the vendor's 6-digit
 PIN — the PIN itself is never stored), `vendors.email` (magic-link
@@ -37,7 +45,9 @@ logo, shown on their ordering page and in the directory). Order
 statuses are two independent tracks: `payment_status`
 (`awaiting_payment → paid`, plus `cancelled`/`refunded`) and
 `fulfilment_status` (`received → preparing → ready → delivered` or
-`picked_up`, plus `cancelled`). The old single `orders.status`
+`picked_up`, plus `cancelled`). The stored fulfilment value
+`received` is displayed everywhere as **"New"** (list, detail,
+filters, admin, MCP tool descriptions). The old single `orders.status`
 column is kept for backward compatibility and derived from the two
 tracks (`paid` → `confirmed`, `ready`/`delivered`/`picked_up` from
 fulfilment, `cancelled` if either track is cancelled). Migrations:
@@ -48,6 +58,25 @@ Every screen is mobile-first (vendors and Prishan work from their
 phones): large tap targets, stacked layout, no horizontal scrolling.
 Verify renders at a 390px viewport (`render-390.js` in this directory
 runs jsdom against the live site), not just desktop width.
+
+Design system (Dec 10 UI/UX rebuild): CSS custom properties in the
+template's `:root` are the single source of truth (colours, type
+scale, spacing, radius, buttons, cards, badges, form fields); see
+section 5 of `UI-UX-BRIEF-2026-12-10.md`. Customer and vendor chrome
+are separate: customers never see a Vendor tab; vendors get the
+portal header (56px, logo + name, Taking-orders switch, overflow
+menu) and mobile bottom nav Orders / Menu / Profile, or a left
+sidebar on desktop ≥ 1024px. The customer order page has a sticky
+bottom order bar on mobile (live total + Place order) and a sticky
+"Your order" summary card on desktop; the flyer `<img>` carries
+`width`/`height` + `aspect-ratio` and the page shows skeleton
+placeholders while loading (CLS fix). The publish form builds the
+deadline ISO string with the real `America/Vancouver` offset via
+`Intl.DateTimeFormat` (`vancouverOffsetISO` in the page script) —
+never a hard-coded `-07:00`/`-08:00` (the Dec 10 bug stored a 6 PM
+deadline as 5 PM). `build.py` fails the build if any function name is
+declared twice in the served script (the duplicate-`setFulfilment`
+bug that broke the Delivery/Pickup toggle).
 
 ## Deploy (from this directory)
 
@@ -113,25 +142,38 @@ their email, get a one-time sign-in link (single use, 15 minutes,
 hash in `vendor_magic_links`), and the link opens the Vendor tab
 signed in. Sessions live in D1 (`vendor_sessions`: token hash,
 vendor_id, expiry) and ride in an HttpOnly Secure SameSite=Lax
-cookie for 30 days. The Vendor tab calls `whoAmI` first, so a
+cookie for 30 days. The vendor portal calls `whoAmI` first, so a
 returning vendor with a valid session goes straight to their
-dashboard instead of the login picker.
+dashboard instead of the login picker. The PIN field auto-submits on
+the 6th digit and the last business is remembered (`localStorage`).
 
 All vendor web actions (`publishMenu`, `activateMenu`,
 `pauseOrdering`, `listOrders`, `updateOrderStatus`, `deleteOrder`,
 `deleteMenu`, `setVendorPin`, `updateVendorProfile`, `getMyVendor`)
 require a valid vendor session cookie (or the MCP bearer for MCP
 tools) and return 401 without one. Customer actions (`getDirectory`,
-`getVendorPage`, `placeOrder`) stay public.
+`getVendorPage`, `placeOrder`) stay public. `adminWhoAmI` returns
+`{ loggedIn }` with HTTP 200 so the admin page can check its session
+without a 401 in the console.
 
-The signed-in vendor dashboard has three sections (segmented
-control): **Orders** (readable cards with customer / order sections,
-a payment badge and a fulfilment badge, per-track controls, workflow
-filter chips), **Publish menu**, and **Profile** (edit name, tagline,
-phone, email, e-transfer email, delivery area/notes and centre, logo
-upload, "Share your ordering link" row with a copy button, Change my
-PIN). Each vendor's ordering page is shareable at
-`https://food.prishanfernando.com/?vendor=<slug>`.
+The signed-in vendor dashboard has three sections: **Orders** (a
+summary strip — To pay / To prepare / Ready — then a scrollable
+filter row defaulting to "Needs action", order cards with one
+primary action per card and the rest under a "⋯ More" menu with
+confirm sheets, relative Vancouver timestamps, 30 s auto-poll with a
+new-order badge/title, and a Refresh button), **Menu** (publish next
+week's menu: label, date, deadline with the real Vancouver offset,
+dishes, packs, flyer photo resized to 1200px JPEG 0.8 on the phone,
+review & publish confirm, draft kept in `localStorage`), and
+**Profile** (edit name, tagline, phone, email, e-transfer email,
+delivery area/notes and centre, logo upload, "Share your ordering
+link" row with Copy / Share / Open, Change my PIN). Each vendor's
+ordering page is shareable at
+`https://food.prishanfernando.com/?vendor=<slug>`. **E-transfer
+guard:** `placeOrder` refuses e-transfer orders while the vendor's
+e-transfer email still ends in `@example.com` (cash still works),
+and publishing a menu is blocked until a real address is saved — the
+dashboard shows a banner linking to Profile until then.
 
 - Set/rotate a vendor's PIN: MCP `set_vendor_pin` (bearer-protected),
   the admin page, or the Vendor tab's "Change my PIN". A PIN is never
@@ -315,12 +357,16 @@ bare-library UAs on POSTs):
   `status` arg still maps to both tracks), then delete it with
   `deleteOrder` so live data starts clean.
 - `python3 verify-web.py` (needs `VENDOR_PIN` env — Ambula's PIN)
-  runs the full web flow: directory + `/admin` checks, test menu
-  with flyer image, exactly-5 enforcement, delivery-without-address
-  refused, pickup + cash order, two-track status moves + legacy
-  single-status path + an invalid move refused, vendor profile edit
-  + logo round trip (reverted), cleanup, and asserts live data is
-  clean apart from the example order.
+  runs the full web flow: directory + `/admin` checks, favicon +
+  manifest, served-script checks (no duplicate function names,
+  `setDeliveryMode`/`setOrderFulfilment`, sticky order bar), test menu
+  with flyer image, exactly-5 enforcement, e-transfer refused while
+  the e-transfer email is a placeholder, delivery-without-address
+  refused, pickup + cash order, delivery + cash order, two-track
+  status moves + legacy single-status path + an invalid move refused,
+  vendor profile edit + logo round trip (reverted), cleanup, and
+  asserts live data is clean (the example order AMB-EX-1000 was
+  deleted Dec 10, so zero orders remain).
 - MCP: `initialize`, `tools/list` (15 tools), a `place_order` round
   trip, `resources/read` on `food-ordering://guide`, admin tools
   (`add_vendor` / `update_vendor` incl. `logo_b64` / `set_vendor_pin` /
@@ -332,16 +378,25 @@ bare-library UAs on POSTs):
 - Render check: `node render-390.js` (needs `VENDOR_PIN` env and
   `jsdom` — `npm install jsdom` in a scratch dir) loads the live
   homepage in jsdom at a 390px viewport and asserts the vendors
-  directory, the `?vendor=ambula` ordering page (vendor header,
-  packs, countdown, checkout), the generic vendor login picker with
-  the masked full-width PIN, the signed-in vendor dashboard
-  (Orders / Publish menu / Profile sections, readable order cards
-  with both badges and per-track buttons, order detail, profile +
-  share link, publish form), and the `/admin` login form with the
-  tabs hidden. Note: `document.body.textContent` also contains the
-  inline `<script>` source, so the script scopes text assertions to
-  the rendered view containers — a body-text check would pass before
-  anything renders.
+  directory (vendor cards as real links, price chips, Test Vendor
+  absent, no bottom tab bar, footer Vendor sign-in link), the
+  `?vendor=ambula` ordering page (vendor header, packs, countdown,
+  checkout, sticky order bar, **Pickup toggle changes the form with
+  no `/actions` request**, picking 5 curries shows $65.00 and enables
+  Place order, the 6th curry is disabled), the generic vendor login
+  picker (masked full-width PIN, **auto-submit on the 6th digit**),
+  the signed-in vendor dashboard (compact header with Taking-orders
+  switch, summary strip, "Needs action" default filter, e-transfer
+  banner, no "WhatsApp: not configured" line, order cards with the
+  "New" fulfilment badge and one primary action, order detail,
+  profile + share link, publish form as "Next menu" with labelled
+  fields), and the `/admin` login form ("Admin sign-in"). Note:
+  `document.body.textContent` also contains the inline `<script>`
+  source, so the script scopes text assertions to the rendered view
+  containers — a body-text check would pass before anything renders.
+  The ordering-page picker tests need an OPEN menu: run while a test
+  menu with a future deadline is live (publish one first, delete it
+  after), otherwise the page renders the closed state.
 
 Note: the seeded Ambula menu is for Friday 11 Dec 2026 with an order
 deadline of Thursday 10 Dec, 6 PM PT. If you verify after that
@@ -366,16 +421,22 @@ hard-delete) a vendor to remove them — their past orders are kept.
 The seed includes one example order on the Ambula menu,
 `AMB-EX-1000` (id 9, `is_example=1`, delivery, e-transfer,
 5-Curries Pack, $65.00, customer "Example Customer"), so the vendor
-can see what an order looks like. It has an "Example" badge in the
-Vendor tab and can be deleted from there (two-tap confirm). Any
-"live data is clean" check must ignore `is_example` orders. Never
-delete it as part of verification cleanup.
+can see what an order looks like. **It was deleted from the live
+database on Dec 10 per the UI/UX brief (P0-8)** — live `listOrders`
+is now empty and every "live data is clean" check asserts zero
+orders. The seed still inserts it on a fresh deploy; delete it again
+after seeding if the live site should start clean.
 
 ## Publishing next week's menu
 
-Vendor tab → "Publish next week's menu", or the MCP `publish_menu`
+Vendor portal → "Menu" (`/vendor/menu`), or the MCP `publish_menu`
 tool. The new menu becomes current; the previous active menu is
-archived. Orders already placed keep working.
+archived. Orders already placed keep working. The form defaults the
+menu date to next Friday and the deadline to the day before at 6:00
+PM, builds the deadline with the real `America/Vancouver` offset,
+resizes the flyer to 1200px JPEG 0.8, keeps a draft in `localStorage`,
+and asks for confirmation before publishing. Publishing is blocked
+while the vendor's e-transfer email is still the placeholder.
 
 ## Template-literal escaping rule (read before editing the page script)
 
@@ -405,3 +466,16 @@ Two bugs from getting this wrong (both Dec 10):
   it; use single quotes. `node --check worker.src.js` catches this
   one, so run it (or `build.py`, which runs it via the worker build)
   before deploying.
+- Dec 10 (UI/UX rebuild): the same halving eats regex escapes in the
+  page script — a regex written `/^\d/` in the source is served as
+  `/^d/`. The rebuild fixed three of these (`/^\+/`, `/\d/` in the
+  Vancouver-offset parser, `/^\//`). After any edit touching a regex
+  in the page script, extract the served script (as `build.py` does)
+  and check the regex SEMANTICS (e.g. run `vancouverOffsetISO` for a
+  December and a July date), not just the syntax. Note also that
+  `Intl` `shortOffset` returns `GMT-7` (no minutes) — the offset
+  parser must accept both `GMT-7` and `GMT-07:00`. And this VM's
+  system tzdata for `America/Vancouver` is wrong (says MST −7 in
+  December), so never validate the offset against this VM's Node —
+  validate with the `America/Los_Angeles` proxy (same DST rules,
+  correct data here) or in a real browser.

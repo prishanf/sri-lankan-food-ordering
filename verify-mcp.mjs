@@ -97,6 +97,7 @@ const pack5 = menu2.packs.find((p) => p.dish_count === 5);
 const placed = toolText(await call("place_order", {
   vendor_slug: "ambula", menu_id: pub.menu_id, pack_id: pack5.id, dish_ids: curryIds.slice(0, 5),
   customer_name: "MCP Test", customer_phone: "604-555-0101", address: "2 Test Ave, Vancouver", postal_code: "V6B 1A1",
+  payment_method: "cash", // e-transfer is refused while the vendor's e-transfer email is still the placeholder (P0-8)
 }));
 const order = placed.order;
 assert(order.status === "awaiting_payment" && order.total_cents === 6500, "order shape");
@@ -165,7 +166,9 @@ const logoCleared = toolText(await call("update_vendor", { vendor_slug: "mcp-tes
 assert(!logoCleared.vendor.logo_b64, "logo should clear");
 console.log("update_vendor logo_b64 round trip ok");
 const allOrders = toolText(await call("list_all_orders", {}));
-assert(allOrders.orders.some((o) => o.order_number === "AMB-EX-1000" && o.vendor_name === "Ambula" && o.payment_status === "awaiting_payment" && o.fulfilment_status === "received"), "list_all_orders should show the example order with vendor name and two-track statuses");
+assert(Array.isArray(allOrders.orders), "list_all_orders should return an orders array");
+assert(allOrders.orders.every((o) => typeof o.payment_status === "string" && typeof o.fulfilment_status === "string" && typeof o.vendor_name === "string"), "list_all_orders orders must carry vendor name and two-track statuses");
+// (The seeded example order AMB-EX-1000 was deleted per the Dec 10 UI/UX brief, so it is no longer asserted here.)
 console.log("list_all_orders ok:", allOrders.orders.length, "orders across vendors");
 const audit = toolText(await call("list_audit_log", { limit: 10 }));
 const addedEntry = audit.entries.find((e) => e.action === "vendor_added" && e.details && e.details.slug === "mcp-test-vendor");
@@ -204,10 +207,8 @@ toolText(await call("delete_order", { order_id: order2.id }));
 await act("deleteMenu", { menu_id: pub.menu_id }, cookie);
 await act("activateMenu", { menu_id: realMenuId }, cookie);
 const clean = toolText(await call("list_orders", { vendor_slug: "ambula" }));
-const realOrders = clean.orders.filter((o) => !o.is_example);
-assert(realOrders.length === 0, "orders not clean: " + JSON.stringify(realOrders));
-assert(clean.orders.some((o) => o.order_number === "AMB-EX-1000" && o.is_example), "example order missing");
-console.log("test orders + menu deleted; live data clean apart from the example order AMB-EX-1000");
+assert(clean.orders.length === 0, "orders not clean: " + JSON.stringify(clean.orders));
+console.log("test orders + menu deleted; live data clean (example order AMB-EX-1000 deleted per the Dec 10 brief)");
 
 // Auth failures.
 const noToken = await rpc("initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "verify-mcp", version: "1.0.0" } }, null);
